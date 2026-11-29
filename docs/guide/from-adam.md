@@ -17,14 +17,17 @@ ADAM's elliptic solves run on ELISHA since ADAM issue #136 (M8), and FLAIL is de
 `elisha_mesh_object` from ADAM's grid and field, packs `q(iv, ...)` for `solve_packed`, allocates the device molds on
 the FNL builds, stops on a refusal with `<option>: ELISHA_ERR_<NAME>: ...`, and turns `ELISHA_ERR_NOT_CONVERGED` into a
 rank-0 warning (FLAIL's behaviour). It passes every option that changes results explicitly, since ADAM tracks
-ELISHA's head: `vcycle=ELISHA_VCYCLE_ADAM`, `assembly=ELISHA_ASSEMBLY_HOST` and `level_operator=ELISHA_OPERATOR_CSR`
-on every backend. With them ADAM's results are FLAIL's, bitwise, on the CPU and on the A30 (ADAM's FLUME and PRISM
-regression suites unchanged); ADAM adopts the symmetric V-cycle, the device assembly or the stencil level operators
-as results changes of its own, with a golden refresh.
+ELISHA's head, on every backend: `assembly=ELISHA_ASSEMBLY_HOST`, `level_operator=ELISHA_OPERATOR_CSR` and the
+V-cycle. Wired with `vcycle=ELISHA_VCYCLE_ADAM` (ADAM #136 S2-S7) its results were FLAIL's, bitwise, on the CPU and
+on the A30 (ADAM's FLUME and PRISM regression suites unchanged). Since ADAM #136 S9 it passes
+`vcycle=ELISHA_VCYCLE_SYMMETRIC`: ADAM's AMR self-gravity runs moved below the FCG tolerance (1e-14 to 2e-11 of the
+fields' maxima) and their multigrid runs got 4 to 11 % faster. The device assembly (S10) and the stencil level
+operators ([#3](https://github.com/szaghi/ELISHA/issues/3)) would be results changes of ADAM's own.
 
 So the ADAM sources in `src/tests` (`adam_*`, `device/adam_fnl_*`, ADAM 669d0bdd) are frozen history: ADAM no longer
 has them to follow. They stay as the oracles of the parity tests, which must keep holding ELISHA bitwise to them with
-the options above; they change only where those tests need it, never to track ADAM. The lattice Green's function's
+FLAIL's options (`vcycle=ELISHA_VCYCLE_ADAM`, the host assembly, CSR); they change only where those tests need it,
+never to track ADAM. The lattice Green's function's
 source of truth is ELISHA's own module ([L0: the math](/reference/math)).
 
 ## The facade
