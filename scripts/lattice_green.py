@@ -42,10 +42,13 @@ Checks (exit 1 on a failure):
 
 **Pinned values (ELISHA).** The emission is not bitwise reproducible across numpy/OpenBLAS builds: on numpy 2.5.1 +
 OpenBLAS 0.3.33 the table differs from ADAM's committed one by at most 1.4e-15 relative (1773 of 6556 values equal)
-and the fitted c3, d6 by up to 4e-11 relative, every check above still passing. ELISHA needs ADAM's values bitwise
-(the solvers' parity), so the elisha flavour rewrites ADAM's committed module (``--from``, by default the test oracle
-``src/tests/adam_lattice_green_library.F90``) and only runs the checks on this run's values; ``--from fresh`` emits
-this run's values instead.
+and the fitted c3, d6 by up to 4e-11 relative, every check above still passing. ELISHA's committed module
+(``src/lib/elisha_lattice_green_library.F90``) is the source of truth since ADAM uses ELISHA (ADAM issue #136): the
+elisha flavour carries the values of ``--from`` (by default that module itself; an ADAM-flavoured module, such as
+the frozen test oracle ``src/tests/adam_lattice_green_library.F90``, is rewritten with ELISHA's names), runs the
+checks above on this run's values, and validates this run's emission against the carried values by tolerance (the
+table 1e-13 relative, the far-field coefficients 1e-9: a fresh emission that moves further is a generator change,
+not round-off); ``--from fresh`` emits this run's values instead.
 
 Usage: ``python3 scripts/lattice_green.py [--radius R] [--out PATH | --check]`` (needs numpy, sympy, mpmath).
 """
@@ -55,6 +58,7 @@ from __future__ import annotations
 import argparse
 import itertools
 import math
+import re
 import sys
 from pathlib import Path
 
@@ -64,7 +68,9 @@ import sympy as sp
 
 REPO = Path(__file__).resolve().parent.parent
 MODULE = REPO / "src" / "lib" / "elisha_lattice_green_library.F90"  # the elisha flavour (ADAM's: adam_lattice_green_library)
-PINNED = REPO / "src" / "tests" / "adam_lattice_green_library.F90"  # ADAM's committed module (669d0bdd), verbatim
+ORACLE = REPO / "src" / "tests" / "adam_lattice_green_library.F90"  # ADAM's committed module (669d0bdd), frozen
+TABLE_RTOL = 1e-13  # a fresh table against the carried one, relative (measured 1.4e-15, numpy 2.5.1 + OpenBLAS 0.3.33)
+COEFF_RTOL = 1e-9  # the far-field coefficients G2_C, G3_C, relative (measured 4e-11)
 RADIUS = 32  # half side of the tabulated cube
 PER_LINE = 3  # values per Fortran line
 PER_DATA = 300  # values per DATA statement (100 lines, under the 255 continuation lines of the standard)
@@ -397,6 +403,27 @@ module elisha_lattice_green_library
 """
 
 
+def literals(text: str) -> tuple[list[float], list[float]]:
+    """Return the table values and the far-field coefficients written in a module of either flavour."""
+    table, coeff = [], []
+    target = coeff
+    for line in text.split("\n"):
+        if line.startswith("data LGF_TABLE("):
+            target = table
+        elif line.startswith("contains"):
+            break
+        for tok in re.findall(r"[+-]\d\.\d+E[+-]\d+_R(?:8)?_?P", line):
+            target.append(float(tok.split("_")[0]))
+    return table, coeff
+
+
+def max_rel(a: list[float], b: list[float]) -> float:
+    """Return the largest relative difference of two equal-length lists (inf when the lengths differ)."""
+    if len(a) != len(b) or not a:
+        return math.inf
+    return max(abs(x - y) / max(abs(y), 1e-300) for x, y in zip(a, b, strict=True))
+
+
 def elisha_flavour(text: str) -> str:
     """Return ADAM's emission with ELISHA's module name, function name, header and kind (the values unchanged)."""
     lines = text.split("\n")
@@ -419,9 +446,10 @@ def main() -> int:
     ap.add_argument("--check", action="store_true", help="compare the committed module instead of writing it")
     ap.add_argument("--flavour", choices=("elisha", "adam"), default="elisha",
                     help="elisha: ELISHA's module (default); adam: ADAM's adam_lattice_green_library, byte for byte")
-    ap.add_argument("--from", dest="source", type=Path, default=PINNED,
-                    help="ADAM's committed module whose values the elisha flavour carries (default: the test oracle "
-                         "src/tests/adam_lattice_green_library.F90); 'fresh' emits this run's values instead")
+    ap.add_argument("--from", dest="source", type=Path, default=MODULE,
+                    help="the committed module whose values the elisha flavour carries (default: ELISHA's own "
+                         "src/lib/elisha_lattice_green_library.F90; an ADAM-flavoured module is rewritten with ELISHA's "
+                         f"names, e.g. the frozen test oracle {ORACLE.relative_to(REPO)}); 'fresh' emits this run's values instead")
     args = ap.parse_args()
     ok = True
     expansion = check_expansion() and derive_g2() and derive_g3()
@@ -460,16 +488,21 @@ def main() -> int:
               f"{float(d3):.2e}")
     text = emit(wedge(g, args.radius), args.radius, c3, d6)
     if args.flavour == "elisha":
-        if str(args.source) != "fresh":
+        if str(args.source) == "fresh":
+            text = elisha_flavour(text)
+        else:
             pinned = args.source.read_text()
-            if pinned != text:
-                print(f"note: this run's emission differs from {args.source} in the last bits (numpy/OpenBLAS); the "
-                      "elisha flavour carries the pinned values, bitwise ADAM's")
-            text = pinned
-        text = elisha_flavour(text)
+            fresh_table, fresh_coeff = literals(text)
+            pin_table, pin_coeff = literals(pinned)
+            dt, dc = max_rel(fresh_table, pin_table), max_rel(fresh_coeff, pin_coeff)
+            near = dt <= TABLE_RTOL and dc <= COEFF_RTOL
+            print(f"this run's emission against {args.source}: table {dt:.2e} (bound {TABLE_RTOL:.0e}), coefficients "
+                  f"{dc:.2e} (bound {COEFF_RTOL:.0e}), relative: {'PASS' if near else 'FAIL'}")
+            ok = ok and near
+            text = pinned if "module elisha_lattice_green_library" in pinned else elisha_flavour(pinned)
     if args.check:
         same = args.out.read_text() == text
-        print(f"{args.out}: {'identical' if same else 'DIFFERS from a fresh emission'}")
+        print(f"{args.out}: {'identical' if same else 'DIFFERS from the emission of the carried values'}")
         ok = ok and same
     elif ok:
         args.out.write_text(text)

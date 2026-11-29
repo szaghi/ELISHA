@@ -10,6 +10,23 @@ it. What changed is the interface: a mesh descriptor instead of ADAM's grid and 
 communicator, a status instead of a stop, and private solvers behind the facade. This page maps a FLAIL client onto
 ELISHA.
 
+## ADAM now uses ELISHA
+
+ADAM's elliptic solves run on ELISHA since ADAM issue #136 (M8), and FLAIL is deleted from ADAM. ADAM's adapter is
+`elliptic_object` (`src/lib/common/adam_elliptic_object.F90`, the realm's `elliptic` component): it builds the
+`elisha_mesh_object` from ADAM's grid and field, packs `q(iv, ...)` for `solve_packed`, allocates the device molds on
+the FNL builds, stops on a refusal with `<option>: ELISHA_ERR_<NAME>: ...`, and turns `ELISHA_ERR_NOT_CONVERGED` into a
+rank-0 warning (FLAIL's behaviour). It passes every option that changes results explicitly, since ADAM tracks
+ELISHA's head: `vcycle=ELISHA_VCYCLE_ADAM`, `assembly=ELISHA_ASSEMBLY_HOST` and `level_operator=ELISHA_OPERATOR_CSR`
+on every backend. With them ADAM's results are FLAIL's, bitwise, on the CPU and on the A30 (ADAM's FLUME and PRISM
+regression suites unchanged); ADAM adopts the symmetric V-cycle, the device assembly or the stencil level operators
+as results changes of its own, with a golden refresh.
+
+So the ADAM sources in `src/tests` (`adam_*`, `device/adam_fnl_*`, ADAM 669d0bdd) are frozen history: ADAM no longer
+has them to follow. They stay as the oracles of the parity tests, which must keep holding ELISHA bitwise to them with
+the options above; they change only where those tests need it, never to track ADAM. The lattice Green's function's
+source of truth is ELISHA's own module ([L0: the math](/reference/math)).
+
 ## The facade
 
 | ADAM (`adam_flail_object`) | ELISHA (`elisha_solver_object`) |
