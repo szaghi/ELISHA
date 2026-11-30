@@ -209,6 +209,8 @@ type :: dcsr
    integer(I4P), allocatable :: sidx(:)                 !< Local column indices to send.
    integer(I4P), allocatable :: rcount(:), rdispl(:)    !< Receive counts and displacements per rank (halo order).
    type(elisha_halo_plan)    :: plan                    !< The exchange among the ranks named by the counts (M7, B1).
+                                                        !< No default: nvfortran 26.9 rejects `plan=elisha_halo_plan()`
+                                                        !< (S-0400); a constructor names it (C7104, #4).
    ! a level operator's block-interior rows as a 7-point stencil (M7, audit C2): set only with ELISHA_OPERATOR_STENCIL
    logical                   :: stencil=.false.         !< The block-interior rows are applied as a stencil.
    integer(I4P)              :: snblk=0                 !< Blocks (rows = snblk * product(snl), block-major).
@@ -445,8 +447,9 @@ contains
    self%singular = .true.
    call self%leaf_hash%free
    call self%node_hash%free
-   self%a = dcsr()
-   self%g = dcsr()
+   ! `plan` named: dcsr() lacks a value for it (C7104; flang rejects it, gfortran and nvfortran fill it as an extension)
+   self%a = dcsr(plan=elisha_halo_plan())
+   self%g = dcsr(plan=elisha_halo_plan())
    self%lbot = 0_I4P
    self%root_max = 0_I4P
    self%has_guess = .false.
