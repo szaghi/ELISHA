@@ -40,6 +40,12 @@ fpm builds the serial library (`-DELISHA_NO_MPI`) with FFTW: link `-lfftw3`.
 
 ## Known compiler issues
 
+- **amdflang, ELISHA v0.1.2.** AMD's flang rejects the library (a structure constructor without one
+  component, [issue #4](https://github.com/szaghi/ELISHA/issues/4)). With that patched by hand, `-O3` builds it wrong:
+  the spectral solver's `setup` passed components of the solver to a method that redefines them, against the standard,
+  and the solves stop with `ELISHA_ERR_SHAPE`, the setups with `ELISHA_ERR_DG_REACH`
+  ([issue #6](https://github.com/szaghi/ELISHA/issues/6)). Both are fixed on `main`, which CI tests with amdflang
+  (AFAR 24.4.0).
 - **nvfortran 25.11 to 26.9: a polymorphic array of an extended solver crashes when it is deallocated**
   ([issue #2](https://github.com/szaghi/ELISHA/issues/2)). The pattern is
   `class(elisha_hierarchical_solver_object), allocatable :: s(:)` allocated, with two or more elements, as a type that

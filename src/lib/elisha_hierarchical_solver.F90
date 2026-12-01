@@ -53,6 +53,12 @@ module elisha_hierarchical_solver
 !<   other row (a block face: a halo, a 2:1 seam's ghost term, a domain face's kind) keeps its CSR entries. The stencil
 !<   takes the CSR entries' order (per active axis: the diagonal's -w, the low neighbour's w, the diagonal's -w, the
 !<   high neighbour's w; the smoother the neighbours only), so the results are bitwise the CSR ones.
+!< - an invariant of the hooks (#6): `apply`, `smooth`, `vcycle` and `assemble` receive `self` and, as another argument
+!<   they define, a component of it (`self%wq`, `self%le(lv)%v`, `self%a`). They and what they call never name that
+!<   component through `self`, and an override must not. F2023 15.5.2.14 (NOTE 2) asks for more: an overlapped portion
+!<   is not defined at all when neither dummy is a POINTER or TARGET, so these calls are non-conforming by the letter.
+!<   Known and kept, the kernels being hot; what broke (amdflang -O3) was a callee that did redefine the component
+!<   through `self`, in the spectral solver's `setup`, fixed. The `vec_*` hooks that update vectors are nopass;
 !< - one change of the numbers, the default (ELISHA notes E1c): the V-cycle is symmetric (`ELISHA_VCYCLE_SYMMETRIC`).
 !<   ADAM's way up reads the coarser correction across a 2:1 face (`E_l`, rows the level's cells next to a coarser
 !<   leaf), its way down restricts into the shadow cells only and never applies the adjoint `E_l^T` to the coarser
