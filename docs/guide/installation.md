@@ -20,7 +20,8 @@ fobis build --mode static-gnu    # lib/gnu/static/libelisha.a (shared-gnu: libel
 ```
 
 `fobis build --lmodes` lists the modes: static and shared libraries and tests for gfortran (`-gnu`), nvfortran
-(`-nvf`) and ifx (`-intel`), built with the compiler's MPI wrapper (the `mpif90` first on `PATH`); the serial twins
+(`-nvf`) and ifx (`-intel`), the static library and the tests for AMD's amdflang (`-amd`, host code only), built with
+the compiler's MPI wrapper (the `mpif90` first on `PATH`); the serial twins of the first three
 (`-serial`, `-DELISHA_NO_MPI`, no MPI library); `tests-nvf-oac`, the OpenACC build (`--varset cc80|cc89|cc90` picks
 the compute capability; cc89 by default). Every mode compiles with `-D_FFTW`; a program that uses ELISHA links
 `-lfftw3`. ELISHA computes in double precision only (`R_P = R8P`): a single-precision build stops at compile time.
