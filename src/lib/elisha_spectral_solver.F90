@@ -412,6 +412,8 @@ contains
                                                                            !< D(G) (E2a).
    integer(I4P)                                                :: nblk(3)  !< Blocks per direction at the level.
    integer(I4P)                                                :: dg_order_ !< Copy of the argument.
+   logical                                                     :: isolated_ !< Copy of the argument.
+   real(R_P)                                                   :: dxyz(3)  !< Cell spacing at the level.
    integer(I4P)                                                :: d        !< Counter.
    character(64)                                               :: w        !< Message buffer.
 
@@ -430,19 +432,18 @@ contains
                             '; the spectral solver needs a uniform mesh (one level)')
       return
    endif
-   self%isolated = .false. ; if (present(isolated)) self%isolated = isolated
-   self%nijk = mesh%nijk
-   self%ngc  = mesh%ngc
-   self%level = mesh%lmin
-   self%dxyz  = mesh%cell_dx(self%level)
+   ! no component of self is an argument of initialize_blocks, which redefines them all through self (F2023 15.5.2.14
+   ! (3); amdflang -O3 then reads nijk after destroy reset it, #6): it sets them from locals and the mesh
+   isolated_ = .false. ; if (present(isolated)) isolated_ = isolated
+   dxyz = mesh%cell_dx(mesh%lmin)
    do d=1, 3
-      nblk(d) = int(mesh%blocks_along(self%level, d), I4P)
+      nblk(d) = int(mesh%blocks_along(mesh%lmin, d), I4P)
    enddo
    dg_order_ = 0_I4P ; if (present(dg_order)) dg_order_ = dg_order
    call elisha_check_dg_order(dg_order_, stat, errmsg) ; if (stat /= ELISHA_OK) return
-   call elisha_check_isolated(self%isolated, present(bc), dg_order_, mesh%null, mesh%periodic, self%dxyz, stat, errmsg)
+   call elisha_check_isolated(isolated_, present(bc), dg_order_, mesh%null, mesh%periodic, dxyz, stat, errmsg)
    if (stat /= ELISHA_OK) return
-   if (.not.self%isolated) then
+   if (.not.isolated_) then
       if (present(bc)) then
          call elisha_check_periodicity(bc, mesh%periodic, mesh%null, stat, errmsg)
       else
@@ -451,12 +452,12 @@ contains
       if (stat /= ELISHA_OK) return
    endif
    if (present(bc)) then ! not isolated (refused above)
-      call self%initialize_blocks(nblk=nblk, nijk=self%nijk, ngc=self%ngc, dxyz=self%dxyz, level=self%level,         &
-                                  null_xyz=mesh%null, isolated=self%isolated, comm=comm, stat=stat, errmsg=errmsg, &
+      call self%initialize_blocks(nblk=nblk, nijk=mesh%nijk, ngc=mesh%ngc, dxyz=dxyz, level=mesh%lmin,       &
+                                  null_xyz=mesh%null, isolated=isolated_, comm=comm, stat=stat, errmsg=errmsg, &
                                   bc=bc, dg_order=dg_order)
    else
-      call self%initialize_blocks(nblk=nblk, nijk=self%nijk, ngc=self%ngc, dxyz=self%dxyz, level=self%level,         &
-                                  null_xyz=mesh%null, isolated=self%isolated, comm=comm, stat=stat, errmsg=errmsg, &
+      call self%initialize_blocks(nblk=nblk, nijk=mesh%nijk, ngc=mesh%ngc, dxyz=dxyz, level=mesh%lmin,       &
+                                  null_xyz=mesh%null, isolated=isolated_, comm=comm, stat=stat, errmsg=errmsg, &
                                   dg_order=dg_order)
    endif
    endsubroutine setup
@@ -508,7 +509,7 @@ contains
    type(elisha_comm_object)                        :: comm_       !< Copy of the argument.
    integer(I4P)                                    :: k, d        !< Counters.
 
-   ! copy first: the arguments may be components of self (setup passes them), which destroy resets
+   ! copies: the arguments must not be components of self, redefined below (F2023 15.5.2.14 (3)); copying does not help
    nblk_ = nblk ; nijk_ = nijk ; ngc_ = ngc ; level_ = level ; dxyz_ = dxyz ; null_ = null_xyz ; isolated_ = isolated
    comm_ = comm
    if (.not.comm_%is_initialized) then
