@@ -42,12 +42,13 @@ GIDEON   = https://github.com/szaghi/GIDEON :: branch=main
 modes = static-gnu shared-gnu
         static-nvf shared-nvf
         static-intel shared-intel
-        static-gnu-serial static-nvf-serial static-flang-serial
+        static-amd
+        static-gnu-serial static-nvf-serial
         static-nvf-oac
         tests-gnu tests-gnu-debug tests-gnu-coverage tests-gnu-serial
         tests-nvf tests-nvf-debug tests-nvf-oac tests-nvf-serial
         tests-intel tests-intel-debug tests-intel-argtemp
-        tests-flang-serial
+        tests-amd
         bench-gnu bench-nvf bench-hierarchical-gnu bench-hierarchical-nvf
         bench-nvf-oac
         bench-ladder-gnu bench-ladder-nvf bench-ladder-nvf-oac
@@ -58,18 +59,12 @@ $EXDIRS = PENF/src/tests/ PENF/src/third_party/ PENF/scripts/ PENF/docs/
           GIDEON/notes/
 $STD_GNU = -std=f2018
 $STD_INT = -standard-semantics -std18
-# the flang driver of the *-flang-serial modes: AMD's (ADAM's *-amd modes); LLVM's with --varset llvm-flang
-$FLANG = amdflang
 # NVIDIA compute capability of the OpenACC modes; override with --varset (e.g. --varset cc90)
 $GPU_CC = cc89
 
 # medooza (CNR-IAC): A30 (cc80); its node drivers cannot run CUDA 13, so CUDA 12.9 (as SETH, SELAH)
 [varset:iac]
 $GPU_CC = cc80,cuda12.9
-
-# LLVM flang, as the CI's flang job installs it (`flang` on the PATH)
-[varset:llvm-flang]
-$FLANG = flang
 
 [varset:cc80]
 $GPU_CC = cc80
@@ -114,6 +109,12 @@ template  = template-lib-shared template-intel template-mpi
 cflags    = -c -fPIC -O3 $STD_INT
 build_dir = lib/intel/shared/
 
+# AMD's flang (the compiler of ADAM's *-amd modes): mpif90 built by amdflang first on PATH
+[static-amd]
+help      = Static library, amdflang + MPI, optimised
+template  = template-lib-static template-amd template-mpi template-release
+build_dir = lib/amd/static/
+
 # ── serial library modes: no MPI (-DELISHA_NO_MPI), one rank ─────────────────
 [static-gnu-serial]
 help      = Static library, gfortran, serial (no MPI), optimised
@@ -131,14 +132,6 @@ output    = libelisha_serial.a
 help      = Static library, ifx, serial (no MPI), optimised
 template  = template-lib-static template-intel-release template-intel template-serial
 build_dir = lib/intel/static-serial/
-output    = libelisha_serial.a
-
-# flang (LLVM, AMD's amdflang): serial and without FFTW, the conformance check that gfortran and nvfortran miss (they
-# accept extensions flang rejects, e.g. a structure constructor omitting a component, C7104, #4)
-[static-flang-serial]
-help      = Static library, flang (amdflang; LLVM flang with --varset llvm-flang), serial (no MPI), no FFTW, optimised
-template  = template-lib-static template-flang-serial template-flang template-release
-build_dir = lib/flang/static-serial/
 output    = libelisha_serial.a
 
 # the device library: the host library plus ELISHA's device backends (src/device/: OpenACC + cuFFT), one
@@ -199,9 +192,9 @@ build_dir = exe-oac/
 help      = Tests, nvfortran, serial (no MPI), optimised, CPU
 template  = template-tests template-serial template-nvf template-release
 
-[tests-flang-serial]
-help      = Tests, flang (amdflang; LLVM flang with --varset llvm-flang), serial (no MPI), no FFTW, optimised
-template  = template-tests template-flang-serial template-flang template-release
+[tests-amd]
+help      = Tests, amdflang + MPI, optimised (fortran-toolchains matrix: family amd)
+template  = template-tests template-amd template-mpi template-release
 
 [tests-intel]
 help      = Tests, ifx + MPI, optimised (fortran-toolchains matrix: family intel)
@@ -316,16 +309,11 @@ template = template-base
 compiler = intel_nextgen
 cflags   = -c $STD_INT
 
-[template-flang]
+# no fc: it would replace the MPI wrapper (mpif90 built by amdflang) of template-mpi
+[template-amd]
 template = template-base
 compiler = amd
-fc       = $FLANG
 cflags   = -c
-
-# serial and without FFTW (no -D_FFTW, no -lfftw3): what any flang can build with no library installed
-[template-flang-serial]
-preproc  = -DELISHA_NO_MPI
-ext_libs =
 
 [template-release]
 build_profile = release
