@@ -4,6 +4,23 @@ All notable changes to this project are documented here.
 Versions follow [Semantic Versioning](https://semver.org/).
 Format follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.1.3] — 2026-12-01
+### Added
+- **scripts**: Lattice_green.py carries ELISHA's own module; ADAM oracles frozen (E1, ADAM #136)
+
+
+### Documentation
+- **guide**: From-adam: ADAM runs the symmetric V-cycle since its #136 S9
+
+- **hierarchical**: The aliasing invariant of the hooks; amdflang note (#6)
+
+
+### Fixed
+- **hierarchical**: Name plan in the dcsr() resets (C7104, amdflang)
+
+- **spectral**: Setup passes no component of self to initialize_blocks (#6)
+
+
 ## [0.1.2] — 2026-11-21
 ### Added
 - **status**: ELISHA_ERR_NOT_CONVERGED, an iterative solve stopped above its tolerance
