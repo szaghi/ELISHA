@@ -4,12 +4,13 @@
 // ADAM's docs harness (by way of SETH's theme): in the dark theme a page figure <img src=".../x.png"> shows x-dark.png,
 // its night twin drawn by docs/scripts/make_doc_figures.py, when it exists (dark-figures.data.ts), and stays a washi
 // card otherwise (custom.css). The casts, figure cards and home sections are styled in custom.css.
-import DefaultTheme from 'vitepress/theme'
+import DefaultTheme from 'vitepress/theme-without-fonts'
 import { h, nextTick, watch } from 'vue'
 import { onContentUpdated, useData, useRoute, withBase } from 'vitepress'
 import { pageRedirects } from './redirects'
 import HomeGallery from './HomeGallery.vue'
 import { data as darkFigures } from './dark-figures.data'
+import './fonts.css'
 import './custom.css'
 
 // The twins are swapped on the client only, after the content is mounted (the server-rendered page always carries the
