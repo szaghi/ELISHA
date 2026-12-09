@@ -10,9 +10,9 @@
 
 ### **E**lliptic **L**aplacian **I**nversion, **S**pectral and **H**ierarchical **A**lgorithms
 
-> The elliptic solvers of ADAM, pulled out into a library of their own. Elisha asked Elijah for a double portion of
-> his spirit and took up his mantle (2 Kings 2:9–13); ELISHA took up FLAIL's, kept it bitwise, and fixed the one
-> thing its master got wrong.
+> Poisson's equation on block-structured meshes, for HPC in modern Fortran: a direct FFT solver on uniform lattices
+> that returns the discrete solution to round-off, and multigrid-preconditioned conjugate gradients on 2:1 AMR
+> octrees. Elisha asked Elijah for a double portion of his spirit (2 Kings 2:9); ELISHA has two solvers.
 
 [![Version](https://img.shields.io/github/v/release/szaghi/ELISHA?label=version)](https://github.com/szaghi/ELISHA/releases)
 [![CI](https://github.com/szaghi/ELISHA/actions/workflows/ci.yml/badge.svg)](https://github.com/szaghi/ELISHA/actions/workflows/ci.yml)
@@ -23,36 +23,30 @@
 [![License: BSD-3](https://img.shields.io/badge/license-BSD--3--Clause-blue)](LICENSE.bsd-3.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE.mit.md)
 
-<p>
-<a href="https://szaghi.github.io/ELISHA/tutorial/08-embers"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/public/tutorial/casts/t08-embers-dark.webp"><img src="docs/public/tutorial/casts/t08-embers-light.webp" alt="Two embers orbiting in free space on an adaptive mesh, one isolated hierarchical solve per frame" height="300"></picture></a>
-<a href="https://szaghi.github.io/ELISHA/tutorial/06-iterations"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/public/tutorial/casts/t06-iterates-dark.webp"><img src="docs/public/tutorial/casts/t06-iterates-light.webp" alt="The error of each FCG iterate on an AMR mesh: the symmetric V-cycle converges in 12 iterations, ADAM's in 19" height="300"></picture></a>
-</p>
-<p><sub><i>Left: two embers in free space, the mesh refined around them at every step. Right: the error of each FCG
-iterate on an AMR mesh, the symmetric V-cycle against ADAM's, 12 iterations against 19.</i></sub></p>
-<p>
-<a href="https://szaghi.github.io/ELISHA/tutorial/01-box"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/public/tutorial/t01-box-dark.png"><img src="docs/public/tutorial/t01-box.png" alt="A periodic box: the potential and its second-order error" height="150"></picture></a>
-<a href="https://szaghi.github.io/ELISHA/tutorial/03-isolated"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/public/tutorial/t03-isolated-dark.png"><img src="docs/public/tutorial/t03-isolated.png" alt="A star in empty space against the same star among its periodic images" height="150"></picture></a>
-<br>
-<a href="https://szaghi.github.io/ELISHA/tutorial/04-amr"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/public/tutorial/t04-amr-dark.png"><img src="docs/public/tutorial/t04-amr.png" alt="The star on three levels of an AMR mesh, the rings continuous across the seams" height="150"></picture></a>
-<a href="https://szaghi.github.io/ELISHA/tutorial/02-faces"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/public/tutorial/t02-faces-dark.png"><img src="docs/public/tutorial/t02-faces.png" alt="What each face kind writes into the ghost cell" height="150"></picture></a>
-</p>
-
 <div>
 <table>
 <tr>
 <td><b>🔥 Spectral, to round-off</b><br><sub>A direct FFT solver on uniform block lattices: periodic, Dirichlet and Neumann faces by odd and even extensions, or isolated by Hockney and Eastwood with the lattice Green's function. It divides by the eigenvalues of the discrete Laplacian, so what it returns solves the discrete equation to round-off. <a href="https://szaghi.github.io/ELISHA/tutorial/01-box">A periodic box</a> · <a href="https://szaghi.github.io/ELISHA/reference/spectral">Spectral solver</a></sub></td>
-<td><b>🌳 Hierarchical, on 2:1 octrees</b><br><sub>Flexible conjugate gradients preconditioned by a multigrid V-cycle on 2:1-balanced octrees of blocks, the FFT solver at its root; free space by the James step; inhomogeneous boundary values. Its V-cycle is symmetric, which ADAM's was not: it converges where ADAM's stalled, in 24 to 30% less time. <a href="https://szaghi.github.io/ELISHA/tutorial/04-amr">Refine where it matters</a> · <a href="https://szaghi.github.io/ELISHA/tutorial/06-iterations">Watching the FCG</a></sub></td>
+<td><b>🌳 Hierarchical, on 2:1 octrees</b><br><sub>Flexible conjugate gradients preconditioned by a multigrid V-cycle on 2:1-balanced octrees of blocks, the FFT solver at its root; free space by the James step; inhomogeneous boundary values. Its V-cycle is symmetric at the 2:1 seams: it converges where the reference implementation's non-symmetric one stalled, in 24 to 30% less time. <a href="https://szaghi.github.io/ELISHA/tutorial/04-amr">Refine where it matters</a> · <a href="https://szaghi.github.io/ELISHA/tutorial/06-iterations">Watching the FCG</a></sub></td>
 </tr>
 <tr>
 <td><b>🌌 Stars in empty space</b><br><sub>Isolated boundaries on both paths, which agree with each other to 1e-10 and with the analytic potential of a Gaussian star to the discretisation; the binding energy from the solver's energy. <a href="https://szaghi.github.io/ELISHA/tutorial/03-isolated">A star in empty space</a> · <a href="https://szaghi.github.io/ELISHA/cookbook/gravity">Self-gravity</a></sub></td>
 <td><b>🙏 Refuses politely</b><br><sub>A mesh that is not 2:1, faces that do not pair, a solve that does not converge: each comes back as one of 36 named status codes with a message, the same on every rank. The library never stops your program, and a solve that did not converge still hands back its last iterate. <a href="https://szaghi.github.io/ELISHA/cookbook/faces">Which faces go together</a> · <a href="https://szaghi.github.io/ELISHA/reference/status">Status codes</a></sub></td>
 </tr>
 <tr>
-<td><b>⚡ Many ranks, many GPUs</b><br><sub>Any MPI communicator, or none (the serial build); FFTW on the host, cuFFT and OpenACC on NVIDIA GPUs, with your arrays on the device if you like, bitwise the same. On an A30 the multigrid takes 17 to 37% less time than ADAM's GPU code, and solves a 3.9 M-cell AMR problem in half the time of 64 CPU cores. <a href="https://szaghi.github.io/ELISHA/tutorial/09-gpu">On the GPU</a> · <a href="https://szaghi.github.io/ELISHA/guide/performance">Performance</a></sub></td>
-<td><b>🔬 Verification you can rerun</b><br><sub>Bitwise to ADAM's code on 1 to 3 ranks with gfortran, nvfortran and ifx, and on an A30; the physics against analytic solutions; scaling ladders to 64 CPU ranks and 4 A30s; every number in the documentation printed by a program that CI compiles and runs. <a href="https://szaghi.github.io/ELISHA/verification/">Verification</a></sub></td>
+<td><b>⚡ Many ranks, many GPUs</b><br><sub>Any MPI communicator, or none (the serial build); FFTW on the host, cuFFT and OpenACC on NVIDIA GPUs, with your arrays on the device if you like, bitwise the same. On an A30 the multigrid takes 17 to 37% less time than the reference GPU kernels, and solves a 3.9 M-cell AMR problem in half the time of 64 CPU cores. <a href="https://szaghi.github.io/ELISHA/tutorial/09-gpu">On the GPU</a> · <a href="https://szaghi.github.io/ELISHA/guide/performance">Performance</a></sub></td>
+<td><b>🔬 Verification you can rerun</b><br><sub>Bitwise against a frozen reference implementation on 1 to 3 ranks with gfortran, nvfortran and ifx, and on an A30; the physics against analytic solutions; scaling ladders to 64 CPU ranks and 4 A30s; every number in the documentation printed by a program that CI compiles and runs. <a href="https://szaghi.github.io/ELISHA/verification/">Verification</a></sub></td>
 </tr>
 </table>
 </div>
+
+<table>
+<tr>
+<td width="33%"><a href="https://szaghi.github.io/ELISHA/tutorial/08-embers"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/public/tutorial/casts/t08-embers-dark.webp"><img src="docs/public/tutorial/casts/t08-embers-light.webp" alt="Two embers orbiting in free space on an adaptive mesh, one isolated hierarchical solve per frame"></picture></a><br><sub><b>Two embers in free space</b>: the mesh refined around them at every step</sub></td>
+<td width="33%"><a href="https://szaghi.github.io/ELISHA/tutorial/06-iterations"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/public/tutorial/casts/t06-iterates-dark.webp"><img src="docs/public/tutorial/casts/t06-iterates-light.webp" alt="The error of each FCG iterate on an AMR mesh: the symmetric V-cycle converges in 12 iterations, the non-symmetric one in 19"></picture></a><br><sub><b>Watching the FCG</b>: the symmetric V-cycle in 12 iterations, the non-symmetric one in 19</sub></td>
+<td width="33%"><a href="https://szaghi.github.io/ELISHA/tutorial/01-box"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/public/tutorial/t01-box-dark.png"><img src="docs/public/tutorial/t01-box.png" alt="A periodic box: the potential and its second-order error"></picture></a><br><sub><b>A periodic box</b>: the residual at round-off, the error second order</sub></td>
+</tr>
+</table>
 
 **[Full documentation](https://szaghi.github.io/ELISHA/)**: [start](https://szaghi.github.io/ELISHA/guide/) · [tutorial](https://szaghi.github.io/ELISHA/tutorial/) · [cookbook](https://szaghi.github.io/ELISHA/cookbook/) · [reference](https://szaghi.github.io/ELISHA/reference/) · [verification](https://szaghi.github.io/ELISHA/verification/) · [API](https://szaghi.github.io/ELISHA/api/)
 
@@ -72,7 +66,7 @@ fobis build --mode tests-gnu && bash scripts/run_tests.sh # the test programs, M
 or the one-line installer (the serial library, under `~/.local`):
 
 ```bash
-curl -fsSL https://github.com/szaghi/ELISHA/releases/latest/download/install.sh | bash -s -- --gnu
+curl -fsSL https://github.com/szaghi/ELISHA/releases/latest/download/install.sh | bash
 ```
 
 as a FoBiS dependency, in the `fobos` of your project (then `fobis fetch && fobis build`):
@@ -107,17 +101,17 @@ call solver%solve_packed(mesh, f, factor, phi, stat, errmsg) ! L_h phi = factor 
 ```
 
 The [tutorial](https://szaghi.github.io/ELISHA/tutorial/) goes from one periodic box to two embers orbiting on an
-adaptive mesh and onto the GPU; the [reference](https://szaghi.github.io/ELISHA/reference/) lists every argument,
-kind and status code.
+adaptive mesh and onto the GPU; the [cookbook](https://szaghi.github.io/ELISHA/cookbook/) has short recipes for
+specific tasks; the [reference](https://szaghi.github.io/ELISHA/reference/) lists every argument, kind and status code.
 
 ## Authors
 
 **[Stefano Zaghi](https://github.com/szaghi)** · stefano.zaghi@gmail.com
-> *Chief Yak Shaver & Inheritor of Mantles* — wrote FLAIL inside ADAM, then pulled it out again as its own library,
-> because the fourth extraction of a monorepo is when you finally get the naming right
+> *Chief Yak Shaver & Serial Library Resurrector* — wanted two solvers behind one facade, then made them agree to
+> 1e-10 in free space so that the facade's choice would not matter
 
 **[Claude](https://claude.ai)** (Anthropic)
-> *Tireless Rubber Duck & Professional Ghost Filler* — AI pair programmer; fills the ghost layers so humans don't
+> *Omniscient Code Oracle & Tireless Rubber Duck* — AI pair programmer; fills the ghost layers so humans don't
 > have to, found the V-cycle that was not symmetric, and has mentioned it ever since
 
 ## License
