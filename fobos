@@ -12,7 +12,9 @@ authors    = Stefano Zaghi
 # (gnu, nvf, intel, amd) on every Linux vendor and runs scripts/run_tests.sh
 [scaffold]
 toolchain = linux-gnu
-matrix    = linux-gnu linux-nvhpc linux-oneapi linux-amd
+# linux-lfortran: LFortran's full image (Open MPI built with LFortran, FFTW), mode tests-lfortran (the LFortran CI of the
+# ecosystem, ~/fortran/lfortran-ci.md)
+matrix    = linux-gnu linux-nvhpc linux-oneapi linux-amd linux-lfortran
 fpm       = true
 docs_examples = docs/examples
 
@@ -49,6 +51,7 @@ modes = static-gnu shared-gnu
         tests-nvf tests-nvf-debug tests-nvf-oac tests-nvf-serial
         tests-intel tests-intel-debug tests-intel-argtemp
         tests-amd
+        tests-lfortran
         bench-gnu bench-nvf bench-hierarchical-gnu bench-hierarchical-nvf
         bench-nvf-oac
         bench-ladder-gnu bench-ladder-nvf bench-ladder-nvf-oac
@@ -148,6 +151,10 @@ cflags       = -c -acc -gpu=$GPU_CC -cudalib=cufft -Minfo=accel
 build_dir    = lib/nvf/static-oac/
 
 # ── test modes: every program of src/tests into exe/, run by scripts/run_tests.sh ──
+[tests-lfortran]
+help      = Tests, LFortran + MPI, optimised (fortran-toolchains matrix: family lfortran)
+template  = template-tests template-lfortran template-mpi template-release
+
 [tests-gnu]
 help      = Tests, gfortran + MPI, optimised (fortran-toolchains matrix: family gnu)
 template  = template-tests template-gnu template-mpi template-release
@@ -293,6 +300,13 @@ mod_dir         = mod/
 cflags_heritage = True
 colors          = True
 jobs            = 8
+
+# LFortran does not preprocess .F90 by itself: --cpp is mandatory; it reallocates an allocatable array on assignment
+# only with --realloc-lhs-arrays (as gfortran does by default)
+[template-lfortran]
+template = template-base
+compiler = lfortran
+cflags   = -c --cpp --realloc-lhs-arrays
 
 [template-gnu]
 template = template-base

@@ -1,0 +1,11 @@
+# The ELISHA tests that fail with LFortran, read by scripts/ci/evaluate.sh: `name  category  note`.
+# A test that fails and is not listed is a regression; a listed one that passes is fixed: remove it.
+#
+# With LFortran's main at 0.69.0-1421-g4c7b34fa2 (ghcr.io/szaghi/fortran-toolchains:lfortran-0.69, the full image: Open
+# MPI built with LFortran, FFTW) the library builds, but 8 tests do not: they use IEEE_USUAL, missing from LFortran's
+# ieee_exceptions (lfortran/lfortran#18594: the flag arrays). Since fobis does not link when a compilation fails, CI
+# reports the build failure and runs no test.
+#
+# Measured behind it, with IEEE_USUAL written as its definition [IEEE_OVERFLOW, IEEE_DIVIDE_BY_ZERO, IEEE_INVALID] in a
+# scratch copy: the MPI build is complete and all 24 tests pass under mpirun, so this list is empty. When LFortran has
+# IEEE_USUAL, make LFortran blocking: drop it from NONBLOCKING_FAMILIES in scripts/ci/matrix.sh.
