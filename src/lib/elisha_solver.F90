@@ -196,7 +196,7 @@ contains
    endsubroutine reset_wall
 
    subroutine setup(self, mesh, comm, stat, errmsg, path, isolated, bc, dg_order, tolerance, max_iterations, root_cells, &
-                    spectral_mold, hierarchical_mold, level_operator, vcycle, assembly)
+                    spectral_mold, hierarchical_mold, level_operator, vcycle, assembly, free_direct)
    !< Choose and set up the solver for the current mesh: call it on the initial mesh and after every regrid (it rebuilds
    !< the solver). Collective over `comm`, which the solver keeps (a copy: the caller frees the communicator after
    !< `destroy`). The mesh is validated here (collectively) unless the caller did it.
@@ -239,6 +239,10 @@ contains
    integer(I4P),                                    intent(in),  optional :: vcycle !< Hierarchical: the V-cycle.
    integer(I4P),                                    intent(in),  optional :: assembly !< Hierarchical: where a solve is
                                                                                       !< assembled (host, device).
+   logical,                                         intent(in),  optional :: free_direct !< Spectral, free-space ghosts:
+                                                                                         !< the direct sum instead of
+                                                                                         !< the FFT (ELISHA #8; default
+                                                                                         !< false).
    integer(I4P)                                                           :: path_     !< The path asked.
    integer(I4P)                                                           :: dg_order_ !< The operator's order.
    integer(I4P)                                                           :: bc_(2,3)  !< The kinds (periodic if none).
@@ -287,6 +291,7 @@ contains
       else
          allocate(elisha_spectral_solver_object :: self%spectral)
       endif
+      if (present(free_direct)) self%spectral%free_direct = free_direct
       call self%spectral%setup(mesh=mesh, comm=comm, stat=stat, errmsg=errmsg, isolated=isolated, bc=bc, &
                                dg_order=dg_order)
       if (stat /= ELISHA_OK) then

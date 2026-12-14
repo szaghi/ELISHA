@@ -33,6 +33,7 @@ What the case catches:
 | E2b | zero-ghost faces with D(G) $p = 2..8$ (Z/Z P/P P/P; Z/Z D/D N/N; Z/Z Z/Z Z/Z; 2-D Z/Z N/N), $16^3$ cells: a manufactured $u$, its source $D(G)u$ computed here | $u$ recovered to $10^{-9}$; the ghosts returned equal to the rules applied to the interior; CG iterations $\le 40$; at $p = 4$ the iterations on 16 and 32 cells per axis within one; the compact operator with zero ghosts equal to ghost-Dirichlet, bit for bit |
 | E3a | $f = \nabla\cdot\nabla u$ by PRISM's centred FD and FV operators of order $2s$, $s = 1..4$ (periodic, D/D, N/N D/D, D/N P/P N/D, Z/Z, Z/Z D/D N/N), one $16^3$ block | $\nabla\cdot\nabla\phi$ from the solution and its returned ghosts equal to $f$: $\le 10^{-11}$ (direct), $\le 10^{-9}$ (zero ghosts, CG) |
 | E3c | free-space faces with D(G) $p = 2, 4, 6$ (F everywhere; F next to D/D and P/P; F/Z N/N F/F), $2^3$ blocks of $4^3$ cells | the ghost slabs against the direct sum $-\sum f\,dV/(4\pi r)$, $\le 10^{-12}$; $D(G)\phi = $ factor $f$ with them, $\le 10^{-10}$; CG iterations $\le 40$ |
+| E3c FFT | the solver's two ways to the free ghosts (ELISHA #8): the FFT convolution (the default) and the direct sum (`free_direct`), an off-centre Gaussian plus a weak smooth background; 3-D F everywhere ($p = 4$) and F/Z D/D F/F ($p = 6$) on $3^3$ blocks of $4^3$ cells, 2-D F/F F/F ($p = 4$) | the returned potential, every ghost layer, equal: $\max\lvert\phi_{FFT} - \phi_{direct}\rvert / \max\lvert\phi\rvert \le 10^{-12}$ |
 | order | D/D D/D D/D on $16^3$, $32^3$, $64^3$ cells against the continuum | compact $\ge 1.9$; wide $p = 4$ $\ge 3.8$ |
 
 ## Results
@@ -50,7 +51,8 @@ ELISHA (gfortran 16.2, np 2; iterations and orders the same on np 1 and 3, and o
 | E2b: the CG stopped at `max_iterations` = 1 (p = 4, Z/Z D/D N/N); then 200 | `ELISHA_ERR_NOT_CONVERGED`, the last iterate finite; converged | as expected, np 1 to 3 | a rank-0 warning (not ADAM's status) |
 | E3a: PRISM's FD and FV, direct solves | $10^{-11}$ | $5\cdot10^{-16}$ to $9.9\cdot10^{-16}$ | $10^{-15}$ |
 | E3a: zero-ghost (CG) solves | $10^{-9}$ | $\le 8.4\cdot10^{-13}$ | |
-| E3c: free ghosts against the direct sum | $10^{-12}$ | $\le 2.9\cdot10^{-16}$ | |
+| E3c: free ghosts (FFT) against the direct sum | $10^{-12}$ | $\le 1.7\cdot10^{-15}$ | |
+| E3c FFT: the potential, FFT against the solver's direct sum | $10^{-12}$ | $\le 3.5\cdot10^{-15}$ | |
 | E3c: $D(G)\phi$ against factor $f$; CG iterations $p = 2, 4, 6$ | $10^{-10}$; $\le 40$ | $\le 4.0\cdot10^{-12}$; 1, 17–18, 24 | |
 | D/D order against the continuum, compact ($16\to32\to64$) | $\ge 1.9$ | 1.976, 1.994 | 1.99 |
 | D/D order, wide $p = 4$ | $\ge 3.8$ | 3.950, 3.987 | |

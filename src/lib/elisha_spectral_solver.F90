@@ -103,8 +103,11 @@ module elisha_spectral_solver
 !< holds the continuum free-space potential of the source, `g(x) = -sum_y factor f(y) dV / (4 pi |x - y|)`. The
 !< operator is the zero-ghost one (the two kinds mix on an axis, and share the CG path and its preconditioner); the
 !< ghost values move to the right-hand side, `D(G)_0 u = factor f - D(G) u_g` (u_g: g in the ghost slabs, zero
-!< inside), and the returned ghost layers carry g. Rank 0 sums over the gathered source (`free_ghosts`), so the values
-!< do not depend on the decomposition; the cost is O(ghost-slab cells x cells), a direct sum. The wide D(G) only.
+!< inside), and the returned ghost layers carry g. Rank 0 computes g from the gathered source (`free_ghosts`), so the
+!< values do not depend on the decomposition: by FFT, the convolution with the continuum kernel 1/|x - y| over the
+!< source zero-padded to at least 2 (n + ghost depth) cells per axis (ELISHA #8, Hockney-Eastwood; the direct sum's
+!< values to round-off, O(N log N)); `free_direct` keeps the first version's direct sum, O(ghost-slab cells x cells).
+!< The wide D(G) only.
 !< Edges and corners of the ghost region stay zero: D(G) reads along the axis lines only.
 !<
 !< **Scope (refused with a status otherwise).** One level for every block, the blocks covering the domain. Without
@@ -124,7 +127,7 @@ use elisha_status, only : ELISHA_OK, ELISHA_ERR_NO_FFT, ELISHA_ERR_FFT_PLAN, ELI
                           elisha_set_error
 use elisha_setup_checks, only : elisha_check_bc, elisha_check_dg_order, elisha_check_isolated, elisha_check_path, &
                                 elisha_check_periodicity, elisha_check_reach, elisha_check_unbounded
-use elisha_spectral, only : elisha_axis_eigenvalue, elisha_axis_transform_size, elisha_dg_stencil
+use elisha_spectral, only : elisha_axis_eigenvalue, elisha_axis_transform_size, elisha_dg_stencil, elisha_smooth_size
 use elisha_extension, only : elisha_axis_map, elisha_set_plane
 use elisha_lattice_green_library, only : elisha_lattice_green
 implicit none
@@ -155,6 +158,8 @@ type :: elisha_spectral_solver_object
    logical                   :: pcg=.false.            !< Some axis has zero-ghost faces and the operator is wide.
    logical                   :: free=.false.           !< Some face has free-space ghosts (E3c).
    real(R_P), allocatable    :: g_free(:,:,:)          !< Rank 0, E3c: the free-space ghost slabs, zero elsewhere.
+   logical                   :: free_direct=.false.    !< E3c: the ghost slabs by the direct sum (the first version,
+                                                       !< O(ghost cells x cells)), else by the FFT convolution (#8).
    logical                   :: null_xyz(3)=.false.    !< Null directions.
    real(R_P)                 :: stencil(-8:8)=0._R_P   !< The 1-D D1 D1 stencil (times h^2), offsets -p..p.
    real(R_P)                 :: tolerance=1.e-12_R_P   !< Relative max-norm residual to stop.
@@ -884,11 +889,13 @@ contains
       enddo
       if (self%extended) call self%extend_global
       if (present(energy)) self%f_source = self%f_global
-      if (self%free) call self%free_ghosts(factor=factor, gd=max(gw, self%dg_order))
-      if (self%pcg) then
-         call self%solve_pcg(factor=factor, stat=stat, errmsg=errmsg)
-      else
-         call self%transform(factor=factor, stat=stat, errmsg=errmsg)
+      if (self%free) call self%free_ghosts(factor=factor, gd=max(gw, self%dg_order), stat=stat, errmsg=errmsg)
+      if (stat == ELISHA_OK) then
+         if (self%pcg) then
+            call self%solve_pcg(factor=factor, stat=stat, errmsg=errmsg)
+         else
+            call self%transform(factor=factor, stat=stat, errmsg=errmsg)
+         endif
       endif
       if (present(energy)) then
          if (self%extended) then ! the interior only: the images are not cells
@@ -1702,22 +1709,49 @@ contains
    self%f_global = u
    endsubroutine solve_pcg
 
-   subroutine free_ghosts(self, factor, gd)
+   subroutine free_ghosts(self, factor, gd, stat, errmsg)
    !< Rank 0, E3c: `g_free`, to depth `gd`, the ghost slab of every free-space face (the cells outside along that face's
    !< axis, inside along the others): the continuum free-space potential of the gathered source,
    !< `g(x) = -sum_y factor f(y) dV / (4 pi |x - y|)` over the interior cell centres, as PRISM's exact/open face.
-   class(elisha_spectral_solver_object), intent(inout) :: self   !< The solver.
-   real(R_P),                 intent(in)    :: factor !< Source factor.
-   integer(I4P),              intent(in)    :: gd     !< Ghost layers.
+   !<
+   !< **The sum as a convolution (ELISHA #8).** `g` is the aperiodic convolution of the source with the kernel
+   !< `K(o) = 1 / |o h|` (o the integer offset, h the spacing per axis), and a ghost cell is never an interior one, so
+   !< the offset 0 (the kernel's singular value) never enters a ghost value. The convolver (a solver of this solver's
+   !< own type: FFTW on the host, cuFFT on a device backend; made and freed in every call, so that its arrays, 8 times
+   !< the domain, do not stay beside the CG's) holds the source zero-padded to `m >= 2 (n + gd)`
+   !< cells per active axis (13-smooth, as the isolated solver) and the spectrum of `K` wrapped into `(-m/2, m/2]`: the
+   !< circular convolution equals the aperiodic one on every cell from `1 - gd` to `n + gd`, the largest offset
+   !< `n + gd - 1` staying below `m / 2`. Hockney and Eastwood's padding with the continuum kernel instead of a lattice
+   !< Green's function: the values are the direct sum's to round-off, for any spacing and in 2-D (a null axis takes
+   !< one cell, offset 0), at O(m log m) instead of O(ghost cells x cells). `free_direct` keeps the direct sum.
+   class(elisha_spectral_solver_object), intent(inout)         :: self   !< The solver.
+   real(R_P),                            intent(in)            :: factor !< Source factor.
+   integer(I4P),                         intent(in)            :: gd     !< Ghost layers.
+   integer(I4P),                         intent(out)           :: stat   !< Status.
+   character(:), allocatable,            intent(out), optional :: errmsg !< Message.
    real(R_P)                                :: c      !< -factor dV / (4 pi).
    real(R_P)                                :: s, dz2, dyz2 !< Partial sum, squared distances.
    integer(I4P)                             :: lo(3), hi(3) !< The slab.
    integer(I4P)                             :: d, side, i, j, k, ii, jj, kk !< Counters.
+   class(elisha_spectral_solver_object), allocatable :: cv !< The convolver (see above).
 
+   stat = ELISHA_OK
    if (allocated(self%g_free)) deallocate(self%g_free)
    allocate(self%g_free(1-gd:self%n(1)+gd,1-gd:self%n(2)+gd,1-gd:self%n(3)+gd))
    self%g_free = 0._R_P
    c = -factor * product(self%dxyz) / (4._R_P * acos(-1._R_P))
+   if (.not.self%free_direct) then
+      allocate(cv, mold=self)
+      call make_convolver(stat, errmsg)
+      if (stat == ELISHA_OK) then
+         cv%f_global(1:self%n(1),1:self%n(2),1:self%n(3)) = self%f_global(1:self%n(1),1:self%n(2),1:self%n(3))
+         call cv%transform(factor=c, stat=stat, errmsg=errmsg)
+      endif
+      if (stat /= ELISHA_OK) then
+         call cv%destroy
+         return
+      endif
+   endif
    do d=1, 3
       if (self%null_xyz(d)) cycle
       do side=1, 2
@@ -1727,6 +1761,17 @@ contains
             lo(d) = 1 - gd ; hi(d) = 0
          else
             lo(d) = self%n(d) + 1 ; hi(d) = self%n(d) + gd
+         endif
+         if (.not.self%free_direct) then ! the padded array wraps the low ghosts to its end
+            do k=lo(3), hi(3)
+               do j=lo(2), hi(2)
+                  do i=lo(1), hi(1)
+                     self%g_free(i,j,k) = cv%f_global(modulo(i - 1, cv%m(1)) + 1, modulo(j - 1, cv%m(2)) + 1, &
+                                                      modulo(k - 1, cv%m(3)) + 1)
+                  enddo
+               enddo
+            enddo
+            cycle
          endif
          do k=lo(3), hi(3)
             do j=lo(2), hi(2)
@@ -1747,6 +1792,49 @@ contains
          enddo
       enddo
    enddo
+   if (allocated(cv)) call cv%destroy
+   contains
+      subroutine make_convolver(stat_, errmsg_)
+      !< The convolver for depth `gd`: padded sizes, plans (the backend's), the kernel's spectrum (`transform_kernel`).
+      !< Rank 0 only and not collective: no solver setup, which agrees over the ranks.
+      integer(I4P),              intent(out)           :: stat_   !< Status.
+      character(:), allocatable, intent(out), optional :: errmsg_ !< Message.
+      real(R_P)                                        :: r2      !< Squared distance.
+      integer(I4P)                                     :: o(3)    !< Offset.
+      integer(I4P)                                     :: d_, i_, j_, k_ !< Counters.
+
+      cv%comm = self%comm
+      cv%isolated = .true.
+      cv%null_xyz = self%null_xyz
+      cv%dxyz = self%dxyz
+      cv%n = self%n
+      do d_=1, 3
+         cv%m(d_) = 1_I4P
+         if (.not.self%null_xyz(d_)) cv%m(d_) = elisha_smooth_size(2_I4P * (self%n(d_) + gd))
+      enddo
+      cv%nt = cv%m
+      allocate(cv%lam1(0:cv%m(1)/2), cv%lam2(0:cv%m(2)-1), cv%lam3(0:cv%m(3)-1)) ! unused (isolated), a backend
+      cv%lam1 = 0._R_P ; cv%lam2 = 0._R_P ; cv%lam3 = 0._R_P                     ! may place them
+      allocate(cv%f_global(cv%m(1),cv%m(2),cv%m(3)), cv%f_hat(cv%m(1)/2+1,cv%m(2),cv%m(3)))
+      cv%f_hat = (0._R_P, 0._R_P)
+      cv%is_initialized = .true. ! destroy frees the plans of an initialised solver only
+      call cv%make_plans(stat_, errmsg_) ; if (stat_ /= ELISHA_OK) return
+      do k_=1, cv%m(3)
+         o(3) = k_ - 1 ; if (o(3) > cv%m(3) / 2) o(3) = o(3) - cv%m(3)
+         do j_=1, cv%m(2)
+            o(2) = j_ - 1 ; if (o(2) > cv%m(2) / 2) o(2) = o(2) - cv%m(2)
+            do i_=1, cv%m(1)
+               o(1) = i_ - 1 ; if (o(1) > cv%m(1) / 2) o(1) = o(1) - cv%m(1)
+               r2 = sum((real(o, R_P) * self%dxyz)**2)
+               cv%f_global(i_,j_,k_) = 0._R_P
+               if (r2 > 0._R_P) cv%f_global(i_,j_,k_) = 1._R_P / sqrt(r2)
+            enddo
+         enddo
+      enddo
+      allocate(cv%khat(cv%m(1)/2+1,cv%m(2),cv%m(3)))
+      call cv%transform_kernel(stat_, errmsg_) ; if (stat_ /= ELISHA_OK) return
+      cv%f_global = 0._R_P
+      endsubroutine make_convolver
    endsubroutine free_ghosts
 
    subroutine subtract_free_ghosts(self, f)

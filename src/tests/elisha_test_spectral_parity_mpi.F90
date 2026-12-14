@@ -10,7 +10,8 @@ program elisha_test_spectral_parity_mpi
 !< - `setup`/`initialize` + `solve_packed`: periodic (cubic level 0, non-cubic level 1, 2-D null axis), every face-kind
 !<   family (D/D, N/N, D/N, N/D, ghost-Dirichlet, a mix with a periodic axis), isolated, the wide D(G) p = 2..8
 !<   (periodic, and with Dirichlet/Neumann faces), zero-ghost faces with D(G) p = 4 and 8 and free-space ghosts p = 4
-!<   (the rank-0 PCG path);
+!<   (the rank-0 PCG path; ELISHA with `free_direct`, ADAM's direct sum: the FFT default is ELISHA #8, checked by
+!<   `elisha_sv_bc_mpi --free`);
 !< - `initialize_blocks` + `solve_blocks`: the redundant root (gw 0 and 1), ghost-Dirichlet via `dirichlet` (gw 0 and
 !<   ngc), and the rank-0 FFT path (forced with `axis_dg_order`, as the PCG's sub-problems are), periodic and isolated.
 !< Rank 0 prints per case the path, the verdict and a decomposition-independent checksum of ADAM's potential (the
@@ -216,6 +217,7 @@ contains
    else
       call adam%solve_packed(field=field, buf=buf, factor=FACTOR, phi=pa)
    endif
+   eli%free_direct = .true. ! ADAM's direct sum (the FFT default equals it to round-off, ELISHA #8)
    call eli%setup(mesh, c, stat, msg, isolated=isolated, bc=bc, dg_order=int(dgo, I4P))
    if (stat /= ELISHA_OK) then
       call fail(label//': setup: '//msg) ; return
@@ -271,6 +273,7 @@ contains
       call adam%initialize_blocks(nblk=int(nblk, I4P), nijk=int(nijk, I4P), ngc=int(ngc, I4P), dxyz=dxyz, level=0_I4P, &
                                   null_xyz=null, isolated=isolated, dirichlet=dirichlet, bc=bc, dg_order=dg_order, &
                                   axis_dg_order=ado, redundant=redundant)
+      eli%free_direct = .true. ! ADAM's direct sum (ELISHA #8)
       call eli%initialize_blocks(nblk=int(nblk, I4P), nijk=int(nijk, I4P), ngc=int(ngc, I4P), dxyz=dxyz, level=0_I4P, &
                                  null_xyz=null, isolated=isolated, comm=c, stat=stat, errmsg=msg, dirichlet=dirichlet, &
                                  bc=bc, dg_order=dg_order, axis_dg_order=ado, redundant=redundant)
@@ -278,6 +281,7 @@ contains
       call adam%initialize_blocks(nblk=int(nblk, I4P), nijk=int(nijk, I4P), ngc=int(ngc, I4P), dxyz=dxyz, level=0_I4P, &
                                   null_xyz=null, isolated=isolated, dirichlet=dirichlet, bc=bc, dg_order=dg_order, &
                                   redundant=redundant)
+      eli%free_direct = .true. ! ADAM's direct sum (ELISHA #8)
       call eli%initialize_blocks(nblk=int(nblk, I4P), nijk=int(nijk, I4P), ngc=int(ngc, I4P), dxyz=dxyz, level=0_I4P, &
                                  null_xyz=null, isolated=isolated, comm=c, stat=stat, errmsg=msg, dirichlet=dirichlet, &
                                  bc=bc, dg_order=dg_order, redundant=redundant)
