@@ -21,7 +21,8 @@ program elisha_test_facade_parity_mpi
 !< - kinds: Dirichlet/Neumann mixed per axis and ghost-Dirichlet on the FFT path; Dirichlet/Neumann mixed and
 !<   ghost-Dirichlet on the multigrid path (AMR, and forced on a uniform mesh), with boundary values;
 !< - the wide D(G) of order 4 on the FFT path: periodic (direct), zero-ghost faces on x (the rank-0 PCG), free-space
-!<   ghosts on x (PCG);
+!<   ghosts on x (PCG; ELISHA's free ghosts by the direct sum, `free_direct`, ADAM's way: the FFT default, ELISHA #8,
+!<   equals it to round-off, `elisha_sv_bc_mpi --free`);
 !< - a regrid sequence on one pair of facades: uniform (FFT), AMR (multigrid), AMR refined elsewhere (multigrid
 !<   rebuilt), uniform again (FFT), each set up anew and solved twice.
 !< Rank 0 prints per step the path, the iterations of the two solves and the verdict. ADAM's facade needs MPI: built with
@@ -243,7 +244,7 @@ contains
    ! the setups: the same backend, boundaries, operator and root cap
    call a%setup(grid=grid, field=field, isolated=iso, backend=path, bc=bc, dg_order=dg_order, root_cells=root_cells)
    call e%setup(mesh, c, stat, msg, path=path, isolated=isolated, bc=bc, dg_order=dg_order, root_cells=root_cells, &
-                vcycle=ELISHA_VCYCLE_ADAM)
+                vcycle=ELISHA_VCYCLE_ADAM, free_direct=.true.)
    if (stat /= ELISHA_OK) then
       call fail(label//': setup: '//msg)
       return

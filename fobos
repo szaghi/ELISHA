@@ -55,6 +55,7 @@ modes = static-gnu shared-gnu
         bench-gnu bench-nvf bench-hierarchical-gnu bench-hierarchical-nvf
         bench-nvf-oac
         bench-ladder-gnu bench-ladder-nvf bench-ladder-nvf-oac
+        bench-free-gnu bench-free-nvf-oac
 
 [common-variables]
 $EXDIRS = PENF/src/tests/ PENF/src/third_party/ PENF/scripts/ PENF/docs/
@@ -403,3 +404,27 @@ rule_1 = cd docs && npm install --no-audit --no-fund && npm run docs:build
 [rule-clean]
 help = Remove build products and documentation artefacts
 rule = rm -rf exe/ exe-bench/ exe-oac/ exe-bench-oac/ lib/ obj/ mod/ docs/api/ docs/.vitepress/dist/ docs/.vitepress/cache/ docs/public/coverage.json
+
+# free-space ghosts at production size (ELISHA #8): src/bench/free/elisha_bench_free_mpi.F90, ELISHA alone, the FFT
+# convolution against the direct sum and the CG's share; the device build (-D_CUFFT) takes --device
+[bench-free-gnu]
+help      = Benchmark of the free-space ghosts (FFT against the direct sum), gfortran + MPI, optimised
+template  = template-gnu template-mpi template-release
+src       = src/lib/ src/bench/free/
+target    = src/bench/free/elisha_bench_free_mpi.F90
+output    = elisha_bench_free_mpi
+build_dir = exe-bench-free/
+ext_libs  = fftw3
+preproc   = -D_FFTW
+
+[bench-free-nvf-oac]
+help         = Benchmark of the free-space ghosts, nvfortran + MPI (HPC-X), OpenACC + cuFFT (--device)
+template     = template-nvf template-mpi template-release
+src          = src/lib/ src/device/ src/bench/free/
+target       = src/bench/free/elisha_bench_free_mpi.F90
+output       = elisha_bench_free_mpi
+build_dir    = exe-bench-free-oac/
+ext_libs     = fftw3
+preproc      = -D_FFTW -D_CUFFT
+cflags       = -c -acc -gpu=$GPU_CC -cudalib=cufft -Minfo=accel
+lflags       = -acc -gpu=$GPU_CC -cudalib=cufft

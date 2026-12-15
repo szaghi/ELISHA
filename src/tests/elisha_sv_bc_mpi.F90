@@ -35,7 +35,9 @@ program elisha_sv_bc_mpi
 !<     solution's returned ghosts read (`TOL_PRISM`; `TOL_PCG` with zero-ghost faces);
 !<   - `--free` (E3c): free-space ghosts with D(G) p = 2, 4, 6: the ghost slabs against the direct sum
 !<     `-factor sum f dV / (4 pi r)` computed here (`TOL_DISCRETE`), `D(G) phi = factor f` with them (`TOL_FREE`), the CG
-!<     iterations at most `MAX_PCG_IT`;
+!<     iterations at most `MAX_PCG_IT`; and the solver's two ways to the ghosts, the FFT convolution (the default,
+!<     ELISHA #8) and the direct sum (`free_direct`), on an off-centre source, 3-D on 3^3 blocks of 4^3 cells and 2-D,
+!<     the whole returned potential equal to `TOL_DISCRETE` (not ADAM's);
 !<   - `--order`: the D/D order against the continuum on 16^3, 32^3, 64^3 cells, compact (`MIN_ORDER`) and wide p = 4
 !<     (`MIN_ORDER_WIDE`);
 !<   - the refusals (every leg flag runs them too): `--refuse-mixed-periodic` (`ELISHA_ERR_BC_PERIODIC_PAIR`),
@@ -308,6 +310,19 @@ else
                       ' (<= '//fmt(TOL_FREE)//'), CG iterations '//itoa(lit(1))//'-'//itoa(lit(2))//' (<= '//     &
                       itoa(MAX_PCG_IT)//')')
       enddo
+      tl = c%wtime()
+      call leg_start
+      bcx = reshape([F,F, F,F, F,F], [2,3])
+      n3a = [3,3,3] ; n3b = [4,4,4]
+      call check_free_fft('3-D F/F F/F F/F', bcx, 4_I4P, n3a, n3b, .false.)
+      bcx = reshape([F,Z, D,D, F,F], [2,3])
+      n3a = [3,3,3] ; n3b = [4,4,4]
+      call check_free_fft('3-D F/Z D/D F/F', bcx, 6_I4P, n3a, n3b, .false.)
+      bcx = reshape([F,F, F,F, P,P], [2,3])
+      n3a = [3,3,1] ; n3b = [4,4,1]
+      call check_free_fft('2-D F/F F/F    ', bcx, 4_I4P, n3a, n3b, .true.)
+      call leg_row('E3c FFT = direct ', '3 configurations, the potential with its ghosts, max |FFT - direct| / max '// &
+                   fmt(lmax(1))//' (<= '//fmt(TOL_DISCRETE)//')')
       call check_refusal('free-compact')
    endif
    ! the D/D orders against the continuum: wide p = 4 and compact
@@ -742,6 +757,65 @@ contains
       fmt(gmax)//', |D(G) phi - factor f| '//fmt(res)//', CG iterations '//itoa(it(1))//merge(' ok  ', ' FAIL', ok)
    call solver%destroy
    endsubroutine check_free
+
+   subroutine check_free_fft(label, bc, p_, nblk, nijk, null_z)
+   !< E3c, ELISHA #8: the same solve with the free ghosts by the FFT convolution (the default) and by the direct sum
+   !< (`free_direct`), an off-centre source: the returned potential, ghosts included, equal to `TOL_DISCRETE` relative.
+   character(*), intent(in) :: label   !< Configuration label.
+   integer(I4P), intent(in) :: bc(2,3) !< Kinds per face [lo/hi, axis].
+   integer(I4P), intent(in) :: p_      !< Order.
+   integer(I4P), intent(in) :: nblk(3) !< Blocks per direction.
+   integer(I4P), intent(in) :: nijk(3) !< Cells per block per direction.
+   logical,      intent(in) :: null_z  !< 2-D, z null.
+   class(elisha_spectral_solver_object), allocatable :: solver !< The solver.
+   integer(I4P)              :: ncell(3), nbl, gw, b, i, j, k, cc, way !< Counters.
+   integer(I4P)              :: x(3)        !< A global cell.
+   logical                   :: nulls(3)    !< Null axes.
+   real(R_P)                 :: dxyz(3), r2, e(2) !< Spacing, squared distance, error and scale.
+   integer(I4P), allocatable :: coords(:,:) !< This rank's block coordinates.
+   real(R_P),    allocatable :: buf(:), out(:,:) !< Packed source, potential of each way.
+   logical                   :: ok          !< Pass flag.
+
+   ncell = nblk * nijk
+   nulls = [.false., .false., null_z]
+   gw = p_
+   dxyz = L / ncell
+   call round_robin(nblk, coords, nbl)
+   allocate(buf(max(nbl*product(nijk),1)), out(max(nbl*product(nijk+2*gw),1),2))
+   cc = 0
+   do b=1, nbl ! a Gaussian charge off the centre, and a weak smooth background
+      do k=1, nijk(3)
+         do j=1, nijk(2)
+            do i=1, nijk(1)
+               cc = cc + 1
+               x = coords(:,b) * nijk + [i, j, k]
+               r2 = sum(((real(x, R_P) - [0.3_R_P, 0.6_R_P, 0.45_R_P] * ncell) * dxyz)**2, mask=.not.nulls)
+               buf(cc) = exp(-r2 / (4._R_P * maxval(dxyz)**2)) + 0.05_R_P * sin(0.9_R_P * x(1) + 0.4_R_P * x(2))
+            enddo
+         enddo
+      enddo
+   enddo
+   do way=1, 2
+      call new_fft(solver)
+      call solver%initialize_blocks(nblk=nblk, nijk=nijk, ngc=gw, dxyz=dxyz, level=0_I4P, null_xyz=nulls,     &
+                                    isolated=.false., comm=c, stat=stat, errmsg=msg, bc=bc, dg_order=p_)
+      if (failed('initialize_blocks')) return
+      solver%free_direct = way == 2
+      out(:,way) = 0._R_P
+      call solver%solve_blocks(nbl=nbl, coords=coords, buf=buf, factor=FACTOR, gw=gw, out=out(:,way), stat=stat, &
+                               errmsg=msg)
+      if (failed('solve_blocks')) return
+      call solver%destroy
+      deallocate(solver)
+   enddo
+   e = [maxval(abs(out(:,1) - out(:,2))), maxval(abs(out(:,2)))]
+   call c%max_real8(e, stat)
+   e(1) = e(1) / e(2)
+   ok = e(1) <= TOL_DISCRETE
+   call leg_add(e(1), 0._R_P, ok, 0_I4P)
+   if (c%rank == 0) print '(A)', '   D(G) p = '//itoa(p_)//' '//label//': FFT against the direct sum '//fmt(e(1))// &
+      merge(' ok  ', ' FAIL', ok)
+   endsubroutine check_free_fft
 
    subroutine check_prism_ops(label, bc, s_)
    !< E3a: the manufactured `f = div(grad u)` by PRISM's centred FD and FV operators of order 2 s_ (GIDEON's; u's ghosts
