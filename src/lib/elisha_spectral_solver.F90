@@ -38,7 +38,8 @@ module elisha_spectral_solver
 !< executed on every plane and row in turn through fixed buffers (`slab_planes`, `slab_lines`, the backend hooks):
 !< the arithmetic of a value does not depend on how many planes or rows a rank holds, so the potential is bitwise the
 !< same on every rank count. At most `m(3)` ranks hold planes (a pencil layout would lift it). PRISM's CG solves
-!< (`pcg`, below), the multigrid's redundant root and the CG's sub-problems keep the rank-0 path of the first version
+!< (`pcg`, below) run distributed too (`solve_pcg_dist`), unless `cg_rank0`; the rank-0 CG (`cg_rank0`, the parity
+!< tests), the multigrid's redundant root and the rank-0 CG's sub-problems keep the rank-0 path of the first version
 !< (ADAM issue #81, D-81-2): rank 0 gathers the source (`gatherv_r`), places it, transforms (`transform`) and scatters
 !< every block's `phi` (`scatterv_r`); `global_potential` returns the transform array on rank 0 in either path
 !< (diagnostics).
@@ -111,6 +112,14 @@ module elisha_spectral_solver
 !< The wide D(G) only.
 !< Edges and corners of the ghost region stay zero: D(G) reads along the axis lines only.
 !<
+!< **The distributed CG (zero- and free-ghost faces).** Rank r holds the z-planes [cz(r), cz(r+1)) of every vector of
+!< the CG (`solve_pcg_dist`): the source goes from the blocks to the plane owners, D(G) reads the z-neighbours' planes
+!< with their x and y ghosts (`cg_padded`, the faces' rules as `fill_ghosts`), each parity sub-problem of the
+!< preconditioner is a slab solver fed from the sub-lattice planes (`cg_precondition`), the sums are per plane and
+!< added in plane order (`cg_dot`), and every block fetches its window from the owners of its planes. No rank holds a
+!< global array, and the iterates do not depend on the rank count; against the rank-0 CG (`cg_rank0`, the first
+!< version, bitwise ADAM's) the sums and the transforms differ in order, so the values agree to the CG's tolerance.
+!<
 !< **Scope (refused with a status otherwise).** One level for every block, the blocks covering the domain. Without
 !< `bc`, every active direction periodic. Isolated: 3-D, every direction non-periodic, cubic cells (the kernel is the
 !< unit lattice's), the compact operator only. AMR is the hierarchical solver's, which calls this solver on its
@@ -155,7 +164,7 @@ type :: elisha_spectral_solver_object
    logical                   :: extended=.false.       !< Some axis is extended (Dirichlet or Neumann faces).
    integer(I4P)              :: dg_order=0_I4P         !< 0: the compact Laplacian; p: the wide D(G) of order p (E2a).
    integer(I4P)              :: axis_order(3)=0_I4P    !< The operator per axis (dg_order, but in E2b's sub-problems).
-   ! zero-ghost faces with the wide operator (issue #84, E2b): preconditioned CG on rank 0
+   ! zero-ghost faces with the wide operator (issue #84, E2b): preconditioned CG, distributed over z-planes (or on rank 0)
    logical                   :: pcg=.false.            !< Some axis has zero-ghost faces and the operator is wide.
    logical                   :: free=.false.           !< Some face has free-space ghosts (E3c).
    real(R_P), allocatable    :: g_free(:,:,:)          !< Rank 0, E3c: the free-space ghost slabs, zero elsewhere.
@@ -164,6 +173,12 @@ type :: elisha_spectral_solver_object
                                                        !< on the distributed slab transform.
    logical                   :: continuum=.false.      !< Isolated slab kernel: the continuum 1 / |o h| (the free-space
                                                        !< ghosts' convolver), else the lattice Green's function.
+   logical                   :: cg_rank0=.false.       !< The CG of zero/free ghosts on rank 0 over the gathered source
+                                                       !< (the first version, ADAM's way: the parity tests), else
+                                                       !< distributed over z-planes (`solve_pcg_dist`).
+   logical                   :: cg_dist=.false.        !< The CG runs distributed (pcg and not cg_rank0).
+   integer(I4P), allocatable :: cz(:)                  !< Distributed CG: first z-plane (0-based) of each rank [0:ranks].
+   integer(I4P), allocatable :: cown(:)                !< Distributed CG: owner rank of each z-plane [0:n(3)-1].
    logical                   :: null_xyz(3)=.false.    !< Null directions.
    real(R_P)                 :: stencil(-8:8)=0._R_P   !< The 1-D D1 D1 stencil (times h^2), offsets -p..p.
    real(R_P)                 :: tolerance=1.e-12_R_P   !< Relative max-norm residual to stop.
@@ -229,6 +244,12 @@ type :: elisha_spectral_solver_object
       procedure, pass(self), private :: solve_pcg      !< Rank 0: f_global <- factor D(G)^-1 f_global by PCG (E2b).
       procedure, pass(self), private :: free_ghosts    !< Rank 0: g_free by the direct sum (E3c, free_direct).
       procedure, pass(self), private :: free_ghosts_slab !< g_free by the FFT on the slab transform (E3c).
+      procedure, pass(self), private :: solve_pcg_dist   !< `solve_blocks` with the distributed CG.
+      procedure, pass(self), private :: cg_padded        !< Distributed CG: a vector's planes with their ghosts.
+      procedure, pass(self), private :: cg_apply_wide    !< Distributed CG: q = D(G) d.
+      procedure, pass(self), private :: cg_precondition  !< Distributed CG: z = M^-1 r on the slab sub-solvers.
+      procedure, pass(self), private :: cg_dot           !< Distributed CG: sum a b, independent of the rank count.
+      procedure, pass(self), private :: cg_exchange      !< Distributed CG: keyed items from their owner ranks.
       procedure, pass(self), private :: subtract_free_ghosts !< Rank 0: f <- f - D(G) u_g (E3c).
       procedure, pass(self), private :: put_free_ghosts      !< Rank 0: the free-space ghost slabs into a padded array.
       procedure, pass(self), private :: solve_everywhere     !< `solve_blocks` with `redundant`: every rank solves.
@@ -256,6 +277,15 @@ type :: elisha_spectral_solver_object
       procedure, pass(self) :: stage_source    !< `solve_packed(on_device)`: the device source to a host copy (C4).
       procedure, pass(self) :: stage_potential !< `solve_packed(on_device)`: phi between the device and the host.
 endtype elisha_spectral_solver_object
+
+abstract interface
+   subroutine pack_item(key, v)
+   !< Packs the item `key`, held by this rank, into v (`cg_exchange`).
+   import :: I4P, R_P
+   integer(I4P), intent(in)  :: key  !< Item.
+   real(R_P),    intent(out) :: v(:) !< Values.
+   endsubroutine pack_item
+endinterface
 
 #ifdef _FFTW
 integer(c_int), parameter :: FFTW_ESTIMATE=64_c_int !< FFTW planner flag, `fftw3.f03`.
@@ -388,7 +418,9 @@ contains
    endif
    if (allocated(self%sub_par))  deallocate(self%sub_par)
    if (allocated(self%g_free))   deallocate(self%g_free)
-   self%free = .false. ; self%continuum = .false.
+   if (allocated(self%cz))       deallocate(self%cz)
+   if (allocated(self%cown))     deallocate(self%cown)
+   self%free = .false. ; self%continuum = .false. ; self%cg_dist = .false.
    self%pcg = .false. ; self%nsub = 0_I4P ; self%iterations = 0_I4P ; self%residual = 0._R_P
    self%converged = .true.
    self%dg_order = 0_I4P ; self%axis_order = 0_I4P ; self%stencil = 0._R_P ; self%null_xyz = .false.
@@ -473,7 +505,7 @@ contains
    endsubroutine setup
 
    recursive subroutine initialize_blocks(self, nblk, nijk, ngc, dxyz, level, null_xyz, isolated, comm, stat, errmsg, &
-                                          dirichlet, bc, dg_order, axis_dg_order, redundant)
+                                          dirichlet, bc, dg_order, axis_dg_order, redundant, sub_slab)
    !< Size the solver for a uniform grid of `nblk` blocks per direction, `nijk` cells each, at `level` with spacing
    !< `dxyz`, and make the plans (and, isolated, the kernel) on rank 0. No check of a mesh: the caller owns the scope
    !< (the multigrid's coarsest level calls it directly, ADAM issue #81 P5; with `dirichlet`, issue #87). Collective
@@ -509,6 +541,8 @@ contains
    integer(I4P),                         intent(in),  optional :: axis_dg_order(3) !< The operator per axis (E2b's
                                                                                    !< sub-problems).
    logical,                              intent(in),  optional :: redundant   !< Every rank solves (default false).
+   logical,                              intent(in),  optional :: sub_slab    !< A sub-problem of the distributed CG: on
+                                                                              !< the slab transform (default false).
    integer(I4P)                                    :: nblk_(3), nijk_(3), ngc_, level_ !< Copies of the arguments.
    integer(I4P)                                    :: dg_order_   !< Copy of the argument.
    integer(I4P)                                    :: axis_order_(3) !< Copy of the argument.
@@ -562,6 +596,7 @@ contains
                                                     self%bc(:,d) == ELISHA_BC_FREE_GHOSTS)
    enddo
    self%free = any(self%bc == ELISHA_BC_FREE_GHOSTS)
+   self%cg_dist = self%pcg .and. .not.self%cg_rank0
    if (self%pcg) self%stencil = elisha_dg_stencil(self%dg_order)
    self%n = nblk_ * self%nijk
    call elisha_check_reach(self%n, null_, self%dg_order, self%pcg, stat, errmsg)
@@ -602,11 +637,21 @@ contains
       call abandon
       return
    endif
-   ! the distributed slab transform (#84 E5d), for every solve but PRISM's CG ones (rank 0, #84 decision 3), the
-   ! redundant root and the CG's own sub-problems
+   ! the distributed slab transform (#84 E5d), for every solve but PRISM's CG ones (distributed over z-planes, or on
+   ! rank 0 with cg_rank0), the redundant root and the rank-0 CG's sub-problems (the distributed CG's are slabs)
    self%slab = .not.(self%pcg .or. self%redundant .or. present(axis_dg_order))
+   if (present(sub_slab)) self%slab = self%slab .or. sub_slab ! the distributed CG's sub-problems
    if (self%slab) then
       call self%slab_setup(stat, errmsg) ! agrees on the status before its collectives
+   elseif (self%cg_dist) then ! the distributed CG: rank r holds the z-planes [cz(r), cz(r+1)), no global array
+      allocate(self%cz(0:self%comm%nranks), self%cown(0:self%n(3)-1))
+      do k=0, self%comm%nranks
+         self%cz(k) = int((int(k, I8P) * self%n(3)) / self%comm%nranks, I4P)
+      enddo
+      do k=0, self%comm%nranks-1
+         if (self%cz(k+1) > self%cz(k)) self%cown(self%cz(k):self%cz(k+1)-1) = k
+      enddo
+      stat = ELISHA_OK
    elseif (self%comm%rank == 0 .or. self%redundant) then
       allocate(self%f_global(self%m(1),self%m(2),self%m(3)))
       allocate(self%f_source(self%m(1),self%m(2),self%m(3)))
@@ -667,7 +712,7 @@ contains
          call self%sub(c)%s%initialize_blocks(nblk=one_block, nijk=n_sub, ngc=0_I4P, dxyz=dx_sub,     &
                                             level=self%level, null_xyz=null_, isolated=.false., comm=self%comm, &
                                             stat=stat, errmsg=errmsg, bc=bc_sub, dg_order=2_I4P,              &
-                                            axis_dg_order=ord_sub)
+                                            axis_dg_order=ord_sub, sub_slab=self%cg_dist)
          if (stat /= ELISHA_OK) return ! every rank alike (the sub-solver agreed)
       enddo
       endsubroutine make_preconditioner
@@ -813,6 +858,7 @@ contains
    integer(I4P), allocatable                        :: coords_all(:,:) !< Rank 0: block coordinates of every rank.
    real(R_P),    allocatable                        :: buf_all(:)      !< Rank 0: buffer of every rank.
    real(R_P),    allocatable                        :: u_pad(:,:,:)    !< Rank 0, E2b: the solution with its ghosts.
+   integer(I4P), allocatable                        :: klo(:), khi(:)  !< E3c: the planes of g_free per rank.
    real(R_P)                                        :: e               !< sum_cells f phi.
    real(R_P)                                        :: e_(1)           !< e, as the broadcast's buffer.
    integer(I4P)                                     :: nc_(1)          !< 1: rank 0's CG did not converge.
@@ -854,10 +900,17 @@ contains
       call elisha_set_error(stat, errmsg, ELISHA_ERR_SHAPE, HERE//': the packed output is too short')
    call agree_status(self%comm, stat, errmsg, HERE)
    if (stat /= ELISHA_OK) return
+   if (self%cg_dist) then ! the CG distributed over z-planes
+      call self%solve_pcg_dist(nbl=nbl, coords=coords, buf=buf, factor=factor, gw=gw, out=out, stat=stat, &
+                               errmsg=errmsg, energy=energy)
+      return
+   endif
    ! E3c by the FFT: the free-space ghost slabs on the distributed slab transform, collective, to rank 0
    if (self%free .and. .not.self%free_direct) then
+      allocate(klo(0:self%comm%nranks-1), khi(0:self%comm%nranks-1))
+      klo = 1 ; khi = 0 ; klo(0) = 1 - max(gw, self%dg_order) ; khi(0) = self%n(3) + max(gw, self%dg_order)
       call self%free_ghosts_slab(nbl=nbl, coords=coords, buf=buf, factor=factor, gd=max(gw, self%dg_order), &
-                                 stat=stat, errmsg=errmsg)
+                                 klo=klo, khi=khi, stat=stat, errmsg=errmsg)
       if (stat /= ELISHA_OK) return
    endif
    ! gather to rank 0
@@ -1782,9 +1835,11 @@ contains
    enddo
    endsubroutine free_ghosts
 
-   subroutine free_ghosts_slab(self, nbl, coords, buf, factor, gd, stat, errmsg)
-   !< E3c by the FFT (ELISHA #8, then distributed): `g_free` on rank 0, to depth `gd`, the ghost slab of every
-   !< free-space face, `g(x) = -sum_y factor f(y) dV / (4 pi |x - y|)` over the interior cell centres. Collective.
+   subroutine free_ghosts_slab(self, nbl, coords, buf, factor, gd, klo, khi, stat, errmsg)
+   !< E3c by the FFT (ELISHA #8, then distributed): `g_free`, to depth `gd`, the ghost slab of every free-space face,
+   !< `g(x) = -sum_y factor f(y) dV / (4 pi |x - y|)` over the interior cell centres, on every rank over its planes
+   !< `klo(me):khi(me)` (global, 1-based; rank 0 all of them for the rank-0 CG, the owned planes and `gd` more on each
+   !< side for the distributed one), `[1-gd:n+gd]` along x and y. Collective.
    !<
    !< **The sum as a convolution.** `g` is the aperiodic convolution of the source with the kernel `K(o) = 1 / |o h|`
    !< (o the integer offset, h the spacing per axis), and a ghost cell is never an interior one, so the offset 0 (the
@@ -1796,29 +1851,31 @@ contains
    !< values to round-off, for any spacing and in 2-D (a null axis takes one cell, offset 0). Each rank holds its
    !< z-planes of the padded array (about `prod(m) / ranks` cells, made and freed in every call): no rank holds the
    !< padded domain, which on rank 0 (ELISHA #8) bounded the grid by one device's memory. The blocks send their planes
-   !< to the slab owners and fetch their windows back (`solve_slabs`); each rank keeps the cells of its blocks that lie
-   !< in a free-space ghost slab and sends them to rank 0 (the CG's right-hand side, `subtract_free_ghosts`). The
-   !< values do not depend on the rank count (one plan per plane and per row of lines).
+   !< to the slab owners and fetch their windows back (`solve_slabs`); each rank sends the cells of its blocks that lie
+   !< in a free-space ghost slab to the ranks whose planes hold them. The values do not depend on the rank count (one
+   !< plan per plane and per row of lines).
    class(elisha_spectral_solver_object), intent(inout)         :: self          !< The solver.
    integer(I4P),                         intent(in)            :: nbl           !< Blocks of this rank.
    integer(I4P),                         intent(in)            :: coords(1:,1:) !< Block coordinates [3,nbl].
    real(R_P),                            intent(in)            :: buf(1:)       !< Packed interior source of this rank.
    real(R_P),                            intent(in)            :: factor        !< Source factor.
    integer(I4P),                         intent(in)            :: gd            !< Ghost layers.
+   integer(I4P),                         intent(in)            :: klo(0:)       !< First plane of g_free per rank.
+   integer(I4P),                         intent(in)            :: khi(0:)       !< Last plane per rank (< klo: none).
    integer(I4P),                         intent(out)           :: stat          !< Status.
    character(:), allocatable,            intent(out), optional :: errmsg        !< Message.
    class(elisha_spectral_solver_object), allocatable :: cv     !< The convolver.
    real(R_P),    allocatable :: win(:)                 !< This rank's block windows, ghosts included.
-   real(R_P),    allocatable :: sval(:), rval(:)       !< The ghost-slab values, sent and (rank 0) received.
-   integer(I4P), allocatable :: shdr(:), rhdr(:)       !< Their headers: axis, side, block coordinates.
-   integer(I4P), allocatable :: cnt(:), rc(:), rd(:)   !< Rank 0: counts and displacements per rank.
-   integer(I4P)              :: nblk(3), wb(3), lo(3), hi(3) !< Blocks per axis, window extents, slab range.
-   integer(I4P)              :: nf, nv, nr, d, side, b, i, j, k, c, e0, r, hf, tf, tv !< Counters.
+   real(R_P),    allocatable :: sval(:), rval(:)       !< The ghost-slab values, sent and received.
+   integer(I4P), allocatable :: sidx(:), ridx(:)       !< Their global cell indices (3 per value).
+   integer(I4P), allocatable :: sc(:), sd(:), rc(:), rd(:), fill(:), c1(:), d1(:), c2(:), d2(:) !< Alltoallv layout.
+   integer(I4P)              :: nblk(3), wb(3), lo(3), hi(3), g(3) !< Blocks per axis, window, slab range, cell.
+   integer(I4P)              :: nr, me, d, side, b, i, j, k, c, e0, r, pass !< Counters.
    real(R_P)                 :: cf                     !< -factor dV / (4 pi).
    character(*), parameter   :: HERE='elisha_spectral_solver_object%free_ghosts_slab' !< For the messages.
 
    stat = ELISHA_OK
-   nr = self%comm%nranks
+   nr = self%comm%nranks ; me = self%comm%rank
    cf = -factor * product(self%dxyz) / (4._R_P * acos(-1._R_P))
    ! the convolver: an isolated slab solver with the continuum kernel, sized for depth gd
    allocate(cv, mold=self)
@@ -1842,91 +1899,78 @@ contains
    cv%is_initialized = .true. ! destroy frees the plans of an initialised solver only
    call cv%slab_setup(stat, errmsg)
    call agree_status(self%comm, stat, errmsg, HERE)
+   wb = self%nijk + 2 * gd
    if (stat == ELISHA_OK) then
-      wb = self%nijk + 2 * gd
       allocate(win(max(nbl*product(wb),1)))
       call cv%solve_slabs(nbl=nbl, coords=coords, buf=buf, factor=cf, gw=gd, out=win, stat=stat, errmsg=errmsg)
    endif
    call cv%destroy
    deallocate(cv)
    if (stat /= ELISHA_OK) return
-   ! this rank's cells in the free-space ghost slabs (the blocks on a free face; edges and corners stay zero)
+   ! this rank's cells in the free-space ghost slabs (the blocks on a free face; edges and corners stay zero), to the
+   ! ranks whose planes hold them: a first pass counts, a second packs
    nblk = self%n / self%nijk
-   nf = 0 ; nv = 0
-   do b=1, nbl
-      do d=1, 3
-         do side=1, 2
-            if (.not.on_free_face(b, d, side)) cycle
-            nf = nf + 1 ; nv = nv + gd * (product(self%nijk) / self%nijk(d))
+   allocate(sc(0:nr-1), sd(0:nr-1), rc(0:nr-1), rd(0:nr-1), fill(0:nr-1))
+   sc = 0
+   do pass=1, 2
+      if (pass == 2) then
+         sd(0) = 0
+         do r=1, nr-1
+            sd(r) = sd(r-1) + sc(r-1)
          enddo
-      enddo
-   enddo
-   allocate(shdr(max(5*nf,1)), sval(max(nv,1)))
-   hf = 0 ; c = 0
-   do b=1, nbl
-      e0 = (b - 1) * product(wb)
-      do d=1, 3
-         do side=1, 2
-            if (.not.on_free_face(b, d, side)) cycle
-            shdr(hf+1:hf+5) = [d, side, coords(1:3,b)] ; hf = hf + 5
-            call slab_range(d, side)
-            do k=lo(3), hi(3)
-               do j=lo(2), hi(2)
-                  do i=lo(1), hi(1)
-                     c = c + 1
-                     sval(c) = win(e0 + (i + gd) + (j + gd - 1) * wb(1) + (k + gd - 1) * wb(1) * wb(2))
+         allocate(sidx(max(3*sum(sc),1)), sval(max(sum(sc),1)))
+         fill = sd
+      endif
+      do b=1, nbl
+         e0 = (b - 1) * product(wb)
+         do d=1, 3
+            do side=1, 2
+               if (.not.on_free_face(b, d, side)) cycle
+               call slab_range(d, side)
+               do k=lo(3), hi(3)
+                  g(3) = coords(3,b) * self%nijk(3) + k
+                  do j=lo(2), hi(2)
+                     g(2) = coords(2,b) * self%nijk(2) + j
+                     do i=lo(1), hi(1)
+                        g(1) = coords(1,b) * self%nijk(1) + i
+                        do r=0, nr-1
+                           if (g(3) < klo(r) .or. g(3) > khi(r)) cycle
+                           if (pass == 1) then
+                              sc(r) = sc(r) + 1
+                           else
+                              c = fill(r) ; fill(r) = fill(r) + 1
+                              sidx(3*c+1:3*c+3) = g
+                              sval(c+1) = win(e0 + (i + gd) + (j + gd - 1) * wb(1) + (k + gd - 1) * wb(1) * wb(2))
+                           endif
+                        enddo
+                     enddo
                   enddo
                enddo
             enddo
          enddo
       enddo
    enddo
-   ! to rank 0
-   allocate(cnt(nr), rc(nr), rd(nr))
-   cnt = 0 ; rc = 0 ; rd = 0
-   call self%comm%gather_i4(nf, cnt, stat)
+   call self%comm%alltoall_i4(sc, rc, stat)
    if (collective_failed(stat, errmsg, HERE)) return
-   tf = 0
-   if (self%comm%rank == 0) then
-      rc = 5 * cnt
-      do r=2, nr
-         rd(r) = rd(r-1) + rc(r-1)
-      enddo
-      tf = sum(cnt)
-   endif
-   allocate(rhdr(max(5*tf,1)))
-   call self%comm%gatherv_i4(shdr, 5*nf, rhdr, rc, rd, stat)
+   rd(0) = 0
+   do r=1, nr-1
+      rd(r) = rd(r-1) + rc(r-1)
+   enddo
+   allocate(ridx(max(3*sum(rc),1)), rval(max(sum(rc),1)))
+   c1 = 3 * sc ; d1 = 3 * sd ; c2 = 3 * rc ; d2 = 3 * rd
+   call self%comm%alltoallv_i4(sidx, c1, d1, ridx, c2, d2, stat)
    if (collective_failed(stat, errmsg, HERE)) return
-   call self%comm%gather_i4(nv, cnt, stat)
+   call self%comm%alltoallv_r(sval, sc, sd, rval, rc, rd, stat)
    if (collective_failed(stat, errmsg, HERE)) return
-   tv = 0
-   if (self%comm%rank == 0) then
-      rc = cnt ; rd = 0
-      do r=2, nr
-         rd(r) = rd(r-1) + rc(r-1)
-      enddo
-      tv = sum(cnt)
-   endif
-   allocate(rval(max(tv,1)))
-   call self%comm%gatherv_r(sval, nv, rval, rc, rd, stat)
-   if (collective_failed(stat, errmsg, HERE)) return
-   if (self%comm%rank /= 0) return
    if (allocated(self%g_free)) deallocate(self%g_free)
-   allocate(self%g_free(1-gd:self%n(1)+gd,1-gd:self%n(2)+gd,1-gd:self%n(3)+gd))
+   if (khi(me) >= klo(me)) then
+      allocate(self%g_free(1-gd:self%n(1)+gd,1-gd:self%n(2)+gd,klo(me):khi(me)))
+   else
+      allocate(self%g_free(1-gd:self%n(1)+gd,1-gd:self%n(2)+gd,1:0))
+   endif
    self%g_free = 0._R_P
-   c = 0
-   do hf=0, tf-1
-      d = rhdr(5*hf+1) ; side = rhdr(5*hf+2)
-      call slab_range(d, side)
-      do k=lo(3), hi(3)
-         do j=lo(2), hi(2)
-            do i=lo(1), hi(1)
-               c = c + 1
-               self%g_free(rhdr(5*hf+3)*self%nijk(1)+i, rhdr(5*hf+4)*self%nijk(2)+j, rhdr(5*hf+5)*self%nijk(3)+k) = &
-                  rval(c)
-            enddo
-         enddo
-      enddo
+   do c=0, sum(rc)-1
+      self%g_free(ridx(3*c+1),ridx(3*c+2),ridx(3*c+3)) = rval(c+1)
    enddo
    contains
       pure function on_free_face(b_, d_, side_) result(yes)
@@ -1956,6 +2000,638 @@ contains
       endif
       endsubroutine slab_range
    endsubroutine free_ghosts_slab
+
+   subroutine solve_pcg_dist(self, nbl, coords, buf, factor, gw, out, stat, errmsg, energy)
+   !< `solve_blocks` with the distributed CG (zero- or free-ghost faces with the wide D(G), E2b/E3c): the same
+   !< iteration as `solve_pcg`, on z-planes. Rank r holds the planes [cz(r), cz(r+1)) of every vector; D(G) reads its
+   !< z-neighbours' planes (`cg_padded`), the preconditioner's 2^z parity sub-problems are slab solvers (`cg_precondition`),
+   !< the sums are per plane and added in plane order (`cg_dot`), so the iterates do not depend on the rank count. No
+   !< rank holds a global array: the source goes from the blocks to the plane owners, the free-space ghost slabs to the
+   !< planes that read them (`free_ghosts_slab`), and every block fetches its window, ghosts included, from the owners
+   !< of its planes (the ghosts by the faces' rules, the free faces carrying g, as the rank-0 path fills them).
+   !< `wall`: redistribution (and the free ghosts), solve, return.
+   class(elisha_spectral_solver_object), intent(inout)         :: self          !< The solver.
+   integer(I4P),              intent(in)            :: nbl           !< Blocks of this rank.
+   integer(I4P),              intent(in)            :: coords(1:,1:) !< Block coordinates [3,nbl].
+   real(R_P),                 intent(in)            :: buf(1:)       !< Packed interior source of this rank.
+   real(R_P),                 intent(in)            :: factor        !< Source factor.
+   integer(I4P),              intent(in)            :: gw            !< Ghost layers of `out`.
+   real(R_P),                 intent(inout)         :: out(1:)       !< Packed potential, ghosts included.
+   integer(I4P),              intent(out)           :: stat          !< Status.
+   character(:), allocatable, intent(out), optional :: errmsg        !< Message.
+   real(R_P),                 intent(out), optional :: energy        !< sum_cells f phi (all ranks).
+   real(R_P),    allocatable :: fsrc(:,:,:), f(:,:,:), u(:,:,:), r(:,:,:), z(:,:,:), d(:,:,:), q(:,:,:) !< Vectors.
+   real(R_P),    allocatable :: up(:,:,:)              !< The solution's planes with their ghosts (return).
+   real(R_P),    allocatable :: recv(:,:)              !< Items received.
+   integer(I4P), allocatable :: klo(:), khi(:)         !< The planes of g_free per rank.
+   integer(I4P), allocatable :: key(:), own(:)         !< Requests: keys and owners.
+   integer(I4P), allocatable :: sc(:), sd(:), rc(:), rd(:), fill(:), c1(:), d1(:), c2(:), d2(:) !< Alltoallv layout.
+   integer(I4P), allocatable :: shdr(:), rhdr(:)       !< Headers of the source planes.
+   real(R_P),    allocatable :: sval(:), rval(:)       !< Values of the source planes.
+   real(R_P)                 :: fmax(1), rmax(1), rz, rz_new, alpha, e, tm(0:3) !< Scalars, phase marks.
+   integer(I4P)              :: nr, me, k0, nzl, nb(3), nblk(3), np_, gd, b, k, gk, c, rr, e0, it, wx, wy, nq !< Sizes.
+   character(*), parameter   :: HERE='elisha_spectral_solver_object%solve_pcg_dist' !< For the messages.
+
+   stat = ELISHA_OK
+   tm(0) = self%comm%wtime()
+   nr = self%comm%nranks ; me = self%comm%rank
+   k0 = self%cz(me) ; nzl = self%cz(me+1) - self%cz(me)
+   nb = self%nijk ; np_ = nb(1) * nb(2) ; nblk = self%n / nb
+   gd = max(gw, self%dg_order)
+   allocate(fsrc(self%n(1),self%n(2),nzl))
+   fsrc = 0._R_P
+   ! the source: every block plane to the owner of its z-plane (header c1, c2, global plane), this rank's own directly
+   allocate(sc(0:nr-1), sd(0:nr-1), rc(0:nr-1), rd(0:nr-1), fill(0:nr-1))
+   sc = 0
+   do b=1, nbl
+      do k=1, nb(3)
+         rr = self%cown(coords(3,b) * nb(3) + k - 1)
+         if (rr /= me) sc(rr) = sc(rr) + 1
+      enddo
+   enddo
+   call counts_displacements
+   if (collective_failed(stat, errmsg, HERE)) return
+   allocate(shdr(max(3*sum(sc),1)), sval(max(np_*sum(sc),1)), rhdr(max(3*sum(rc),1)), rval(max(np_*sum(rc),1)))
+   fill = sd
+   do b=1, nbl
+      do k=1, nb(3)
+         gk = coords(3,b) * nb(3) + k - 1
+         rr = self%cown(gk)
+         e0 = (b-1)*np_*nb(3) + (k-1)*np_
+         if (rr == me) then
+            call put_plane(coords(1,b), coords(2,b), gk, buf(e0+1:e0+np_))
+         else
+            c = fill(rr) ; fill(rr) = fill(rr) + 1
+            shdr(3*c+1:3*c+3) = [coords(1,b), coords(2,b), gk]
+            sval(np_*c+1:np_*c+np_) = buf(e0+1:e0+np_)
+         endif
+      enddo
+   enddo
+   c1 = 3 * sc ; d1 = 3 * sd ; c2 = 3 * rc ; d2 = 3 * rd
+   call self%comm%alltoallv_i4(shdr, c1, d1, rhdr, c2, d2, stat)
+   if (collective_failed(stat, errmsg, HERE)) return
+   c1 = np_ * sc ; d1 = np_ * sd ; c2 = np_ * rc ; d2 = np_ * rd
+   call self%comm%alltoallv_r(sval, c1, d1, rval, c2, d2, stat)
+   if (collective_failed(stat, errmsg, HERE)) return
+   do c=0, sum(rc)-1
+      call put_plane(rhdr(3*c+1), rhdr(3*c+2), rhdr(3*c+3), rval(np_*c+1:np_*c+np_))
+   enddo
+   deallocate(shdr, sval, rhdr, rval)
+   ! the free-space ghost slabs on the planes that read them: the owned ones and gd more on each side
+   if (self%free) then
+      allocate(klo(0:nr-1), khi(0:nr-1))
+      do rr=0, nr-1
+         klo(rr) = 1 ; khi(rr) = 0
+         if (self%cz(rr+1) > self%cz(rr)) then
+            klo(rr) = self%cz(rr) + 1 - gd ; khi(rr) = self%cz(rr+1) + gd
+         endif
+      enddo
+      call self%free_ghosts_slab(nbl=nbl, coords=coords, buf=buf, factor=factor, gd=gd, klo=klo, khi=khi, &
+                                 stat=stat, errmsg=errmsg)
+      if (stat /= ELISHA_OK) return
+   endif
+   tm(1) = self%comm%wtime()
+   ! the CG of solve_pcg on the planes
+   allocate(f, mold=fsrc)
+   f = factor * fsrc
+   if (self%free) call subtract_free
+   allocate(u, r, z, d, q, mold=f)
+   u = 0._R_P ; r = f ; z = 0._R_P
+   fmax = 0._R_P ; if (nzl > 0) fmax = maxval(abs(f))
+   call self%comm%max_real8(fmax, stat)
+   if (collective_failed(stat, errmsg, HERE)) return
+   self%iterations = 0 ; self%residual = 0._R_P ; self%converged = .true.
+   if (fmax(1) > 0._R_P) then
+      call self%cg_precondition(r, z, stat, errmsg) ; if (stat /= ELISHA_OK) return
+      d = z
+      call self%cg_dot(r, z, rz, stat, errmsg) ; if (stat /= ELISHA_OK) return
+      self%residual = 1._R_P
+      do it=1, self%max_iterations
+         call self%cg_apply_wide(d, q, stat, errmsg) ; if (stat /= ELISHA_OK) return
+         call self%cg_dot(d, q, alpha, stat, errmsg) ; if (stat /= ELISHA_OK) return
+         alpha = rz / alpha
+         u = u + alpha * d
+         r = r - alpha * q
+         self%iterations = it
+         rmax = 0._R_P ; if (nzl > 0) rmax = maxval(abs(r))
+         call self%comm%max_real8(rmax, stat)
+         if (collective_failed(stat, errmsg, HERE)) return
+         self%residual = rmax(1) / fmax(1)
+         if (self%residual <= self%tolerance) exit
+         call self%cg_precondition(r, z, stat, errmsg) ; if (stat /= ELISHA_OK) return
+         call self%cg_dot(r, z, rz_new, stat, errmsg) ; if (stat /= ELISHA_OK) return
+         d = z + (rz_new / rz) * d
+         rz = rz_new
+      enddo
+      self%converged = .not.(self%residual > self%tolerance)
+   endif
+   deallocate(f, r, z, d, q)
+   if (present(energy)) then
+      call self%cg_dot(fsrc, u, e, stat, errmsg) ; if (stat /= ELISHA_OK) return
+      energy = e
+   endif
+   tm(2) = self%comm%wtime()
+   ! return: the planes with their ghosts by the faces' rules, the free faces carrying g (the rank-0 path's fill_ghosts
+   ! then put_free_ghosts: the z ghost planes are copies made before the free x and y slabs are put); every block
+   ! window plane from the rank that holds it
+   call self%cg_padded(u, gw, up, stat, errmsg, put_free=self%free) ; if (stat /= ELISHA_OK) return
+   wx = nb(1) + 2 * gw ; wy = nb(2) + 2 * gw
+   nq = nbl * (nb(3) + 2 * gw)
+   allocate(key(max(nq,1)), own(max(nq,1)))
+   c = 0
+   do b=1, nbl
+      do k=1-gw, nb(3)+gw
+         c = c + 1
+         gk = coords(3,b) * nb(3) + k ! global, 1-based, ghosts outside [1, n(3)]
+         key(c) = ((gk + gw - 1) * nblk(2) + coords(2,b)) * nblk(1) + coords(1,b)
+         own(c) = self%cown(min(max(gk, 1), self%n(3)) - 1)
+      enddo
+   enddo
+   call self%cg_exchange(nq, key, own, wx*wy, pack_window, recv, stat, errmsg) ; if (stat /= ELISHA_OK) return
+   do c=1, nq
+      out((c-1)*wx*wy+1:c*wx*wy) = recv(:,c)
+   enddo
+   tm(3) = self%comm%wtime()
+   self%wall = self%wall + (tm(1:3) - tm(0:2))
+   if (.not.self%converged) &
+      call elisha_set_error(stat, errmsg, ELISHA_ERR_NOT_CONVERGED, HERE//': the CG of the wide D(G) reached '// &
+         'max_iterations ('//trim(str(self%max_iterations, .true.))//') above its tolerance ('// &
+         trim(str(self%tolerance))//')')
+   contains
+      subroutine counts_displacements
+      !< rc from sc, and both displacements.
+      call self%comm%alltoall_i4(sc, rc, stat)
+      sd(0) = 0 ; rd(0) = 0
+      do rr=1, nr-1
+         sd(rr) = sd(rr-1) + sc(rr-1) ; rd(rr) = rd(rr-1) + rc(rr-1)
+      enddo
+      endsubroutine counts_displacements
+
+      subroutine put_plane(b1, b2, g3, v)
+      !< The interior plane v of the block (b1, b2) into this rank's global plane g3 (0-based).
+      integer(I4P), intent(in) :: b1, b2, g3 !< Block coordinates, global plane.
+      real(R_P),    intent(in) :: v(:)       !< Values, i fastest.
+      integer(I4P)             :: jj         !< Counter.
+
+      do jj=1, nb(2)
+         fsrc(b1*nb(1)+1:b1*nb(1)+nb(1),b2*nb(2)+jj,g3-k0+1) = v((jj-1)*nb(1)+1:jj*nb(1))
+      enddo
+      endsubroutine put_plane
+
+      subroutine subtract_free
+      !< f <- f - D(G) u_g on this rank's planes (subtract_free_ghosts), u_g the free-space ghost slabs.
+      integer(I4P) :: p, i, j, kk, o, gz !< Reach, counters, global plane.
+      real(R_P)    :: w(3), y            !< 1 / dx^2 per axis (0 along a null one), D(G) u_g.
+
+      p = self%dg_order
+      w = 0._R_P
+      where (.not.self%null_xyz) w = 1._R_P / self%dxyz**2
+      associate(g=>self%g_free)
+      do kk=1, nzl
+         gz = k0 + kk
+         do j=1, self%n(2)
+            do i=1, self%n(1)
+               y = 0._R_P
+               do o=-p, p
+                  y = y + self%stencil(o) * (w(1) * g(i+o,j,gz) + w(2) * g(i,j+o,gz) + w(3) * g(i,j,gz+o))
+               enddo
+               f(i,j,kk) = f(i,j,kk) - y
+            enddo
+         enddo
+      enddo
+      endassociate
+      endsubroutine subtract_free
+
+      subroutine pack_window(kk, v)
+      !< The window of a block plane from up: key ((t3 + gw - 1) nblk(2) + b2) nblk(1) + b1.
+      integer(I4P), intent(in)  :: kk   !< Key.
+      real(R_P),    intent(out) :: v(:) !< Values, i fastest.
+      integer(I4P)              :: b1, b2, t3, jj, o !< Block coordinates, plane, counters.
+
+      b1 = mod(kk, nblk(1)) ; b2 = mod(kk / nblk(1), nblk(2)) ; t3 = kk / (nblk(1) * nblk(2)) - gw + 1
+      o = 0
+      do jj=1-gw, nb(2)+gw
+         v(o+1:o+wx) = up(b1*nb(1)+1-gw:b1*nb(1)+nb(1)+gw,b2*nb(2)+jj,t3)
+         o = o + wx
+      enddo
+      endsubroutine pack_window
+   endsubroutine solve_pcg_dist
+
+   subroutine cg_padded(self, x, p, u, stat, errmsg, put_free)
+   !< Distributed CG: `u(1-p:n(1)+p, 1-p:n(2)+p, planes)` from this rank's planes of x, the ghosts by the faces' rules
+   !< as `fill_ghosts` sets them (x and y on every plane, then z: a plane outside the owned ones is a neighbour's plane,
+   !< or outside the domain the rule's copy of a plane, after its x and y ghosts). The planes: the owned ones and p on
+   !< each side (the z ghost planes of the return are read from the owners of the first and last planes). `put_free`
+   !< (the return): the
+   !< free-space slabs `g_free` put on the owned planes' x and y faces and on the z ghost planes, after the copies, as
+   !< `put_free_ghosts` after `fill_ghosts`. Collective.
+   class(elisha_spectral_solver_object), intent(inout)         :: self     !< The solver.
+   real(R_P),                 intent(in)            :: x(1:,1:,1:)        !< This rank's planes [n(1),n(2),planes].
+   integer(I4P),              intent(in)            :: p                  !< Ghost layers.
+   real(R_P), allocatable,    intent(inout)         :: u(:,:,:)           !< The planes with their ghosts.
+   integer(I4P),              intent(out)           :: stat               !< Status.
+   character(:), allocatable, intent(out), optional :: errmsg             !< Message.
+   logical,                   intent(in),  optional :: put_free           !< Put the free-space slabs (default false).
+   integer(I4P), allocatable :: key(:), own(:), tq(:)  !< Requests: source planes, owners, target planes.
+   real(R_P),    allocatable :: sgq(:)                 !< Requests: signs.
+   real(R_P),    allocatable :: recv(:,:)              !< Planes received.
+   integer(I4P)              :: k0, nzl, t, src, nq, q, kk, wx, wy, lo(3), hi(3), d, side !< Counters, sizes.
+   real(R_P)                 :: sg                     !< Sign of the rule.
+   logical                   :: put                    !< put_free.
+   integer(I4P)              :: tcur                   !< The plane fill_plane fills.
+
+   put = .false. ; if (present(put_free)) put = put_free
+   k0 = self%cz(self%comm%rank) ; nzl = self%cz(self%comm%rank+1) - k0
+   wx = self%n(1) + 2 * p ; wy = self%n(2) + 2 * p
+   if (allocated(u)) deallocate(u)
+   if (nzl > 0) then
+      allocate(u(1-p:self%n(1)+p,1-p:self%n(2)+p,k0+1-p:k0+nzl+p))
+   else
+      allocate(u(1-p:self%n(1)+p,1-p:self%n(2)+p,1:0))
+   endif
+   u = 0._R_P
+   do kk=1, nzl
+      u(1:self%n(1),1:self%n(2),k0+kk) = x(:,:,kk)
+      call fill_plane(k0+kk)
+   enddo
+   ! the z halo: requests for every plane outside the owned ones (a neighbour's, or the rule's source)
+   allocate(key(max(2*p,1)), own(max(2*p,1)), tq(max(2*p,1)), sgq(max(2*p,1)))
+   nq = 0
+   if (nzl > 0) then
+      do t=k0+1-p, k0+nzl+p
+         if (t >= k0+1 .and. t <= k0+nzl) cycle
+         if (t < 1 .or. t > self%n(3)) then ! outside the domain (D(G) reads them from any plane within p)
+            call zrule(t, src, sg)
+         else
+            src = t ; sg = 1._R_P
+         endif
+         if (sg == 0._R_P) cycle ! zero ghosts: u is zero there
+         nq = nq + 1
+         key(nq) = src ; own(nq) = self%cown(src-1) ; tq(nq) = t ; sgq(nq) = sg
+      enddo
+   endif
+   call self%cg_exchange(nq, key, own, wx*wy, pack_plane, recv, stat, errmsg) ; if (stat /= ELISHA_OK) return
+   ! the free-space slabs on the owned planes (x and y faces) before the z copies land, which hold none
+   if (put) then
+      do d=1, 2
+         if (self%null_xyz(d)) cycle
+         do side=1, 2
+            if (self%bc(side,d) /= ELISHA_BC_FREE_GHOSTS) cycle
+            lo = [1, 1, k0+1] ; hi = [self%n(1), self%n(2), k0+nzl]
+            if (side == 1) then
+               lo(d) = 1 - p ; hi(d) = 0
+            else
+               lo(d) = self%n(d) + 1 ; hi(d) = self%n(d) + p
+            endif
+            if (nzl > 0) u(lo(1):hi(1),lo(2):hi(2),lo(3):hi(3)) = self%g_free(lo(1):hi(1),lo(2):hi(2),lo(3):hi(3))
+         enddo
+      enddo
+   endif
+   do q=1, nq
+      u(:,:,tq(q)) = sgq(q) * reshape(recv(:,q), [wx, wy])
+   enddo
+   if (put .and. .not.self%null_xyz(3) .and. nzl > 0) then ! the z faces' slabs, inside along x and y
+      if (self%bc(1,3) == ELISHA_BC_FREE_GHOSTS .and. k0 == 0) &
+         u(1:self%n(1),1:self%n(2),1-p:0) = self%g_free(1:self%n(1),1:self%n(2),1-p:0)
+      if (self%bc(2,3) == ELISHA_BC_FREE_GHOSTS .and. k0+nzl == self%n(3)) &
+         u(1:self%n(1),1:self%n(2),self%n(3)+1:self%n(3)+p) = &
+            self%g_free(1:self%n(1),1:self%n(2),self%n(3)+1:self%n(3)+p)
+   endif
+   contains
+      subroutine fill_plane(t_)
+      !< The x and y ghosts of the plane t_ by the faces' rules (fill_ghosts, axes 1 and 2).
+      integer(I4P), intent(in) :: t_ !< Plane.
+      integer(I4P)             :: d_, j, l, h, n !< Axis, layer, ghost indices, cells.
+
+      tcur = t_
+      do d_=1, 2
+         n = self%n(d_)
+         do j=1, p
+            l = 1 - j ; h = n + j
+            if (all(self%bc(:,d_) == ELISHA_BC_PERIODIC)) then
+               call copy_line(d_, l, modulo(l - 1, n) + 1, 1._R_P)
+               call copy_line(d_, h, modulo(h - 1, n) + 1, 1._R_P)
+               cycle
+            endif
+            select case(self%bc(1,d_))
+            case(ELISHA_BC_DIRICHLET)
+               call copy_line(d_, l, j, -1._R_P)
+            case(ELISHA_BC_NEUMANN)
+               call copy_line(d_, l, j, 1._R_P)
+            case(ELISHA_BC_DIRICHLET_GHOST)
+               if (j == 1) then
+                  call copy_line(d_, l, 1, 0._R_P)
+               else
+                  call copy_line(d_, l, j-1, -1._R_P)
+               endif
+            case default ! zero ghosts
+               call copy_line(d_, l, 1, 0._R_P)
+            endselect
+            select case(self%bc(2,d_))
+            case(ELISHA_BC_DIRICHLET)
+               call copy_line(d_, h, n+1-j, -1._R_P)
+            case(ELISHA_BC_NEUMANN)
+               call copy_line(d_, h, n+1-j, 1._R_P)
+            case(ELISHA_BC_DIRICHLET_GHOST)
+               if (j == 1) then
+                  call copy_line(d_, h, n, 0._R_P)
+               else
+                  call copy_line(d_, h, n+2-j, -1._R_P)
+               endif
+            case default
+               call copy_line(d_, h, n, 0._R_P)
+            endselect
+         enddo
+      enddo
+      endsubroutine fill_plane
+
+      subroutine copy_line(d_, t1, s1, sg_)
+      !< On the plane tcur: the line t1 of axis d_ set to sg_ times the line s1.
+      integer(I4P), intent(in) :: d_, t1, s1 !< Axis, target and source indices.
+      real(R_P),    intent(in) :: sg_        !< Sign.
+
+      if (d_ == 1) then
+         u(t1,:,tcur) = sg_ * u(s1,:,tcur)
+      else
+         u(:,t1,tcur) = sg_ * u(:,s1,tcur)
+      endif
+      endsubroutine copy_line
+
+      subroutine zrule(t_, src_, sg_)
+      !< The z ghost plane t_ (outside [1, n(3)]) by the faces' rules (fill_ghosts, axis 3): its source plane and sign.
+      integer(I4P), intent(in)  :: t_   !< Ghost plane.
+      integer(I4P), intent(out) :: src_ !< Source plane.
+      real(R_P),    intent(out) :: sg_  !< Sign (0: zero).
+      integer(I4P)              :: n, j, kind !< Cells, layer, the face's kind.
+
+      n = self%n(3)
+      src_ = 1 ; sg_ = 0._R_P
+      if (all(self%bc(:,3) == ELISHA_BC_PERIODIC)) then
+         src_ = modulo(t_ - 1, n) + 1 ; sg_ = 1._R_P
+         return
+      endif
+      if (t_ < 1) then
+         j = 1 - t_ ; kind = self%bc(1,3)
+         select case(kind)
+         case(ELISHA_BC_DIRICHLET) ; src_ = j ; sg_ = -1._R_P
+         case(ELISHA_BC_NEUMANN)   ; src_ = j ; sg_ = 1._R_P
+         case(ELISHA_BC_DIRICHLET_GHOST)
+            if (j > 1) then
+               src_ = j - 1 ; sg_ = -1._R_P
+            endif
+         endselect
+      else
+         j = t_ - n ; kind = self%bc(2,3)
+         select case(kind)
+         case(ELISHA_BC_DIRICHLET) ; src_ = n + 1 - j ; sg_ = -1._R_P
+         case(ELISHA_BC_NEUMANN)   ; src_ = n + 1 - j ; sg_ = 1._R_P
+         case(ELISHA_BC_DIRICHLET_GHOST)
+            if (j > 1) then
+               src_ = n + 2 - j ; sg_ = -1._R_P
+            endif
+         endselect
+      endif
+      endsubroutine zrule
+
+      subroutine pack_plane(k_, v)
+      !< The owned plane k_ (global, 1-based) with its x and y ghosts.
+      integer(I4P), intent(in)  :: k_   !< Plane.
+      real(R_P),    intent(out) :: v(:) !< Values, i fastest.
+
+      v = reshape(u(:,:,k_), [wx*wy])
+      endsubroutine pack_plane
+   endsubroutine cg_padded
+
+   subroutine cg_apply_wide(self, x, y, stat, errmsg)
+   !< Distributed CG: `y = D(G) x` on this rank's planes (apply_wide), the ghosts by `cg_padded`.
+   class(elisha_spectral_solver_object), intent(inout)         :: self        !< The solver.
+   real(R_P),                 intent(in)            :: x(1:,1:,1:) !< This rank's planes.
+   real(R_P),                 intent(inout)         :: y(1:,1:,1:) !< Result.
+   integer(I4P),              intent(out)           :: stat        !< Status.
+   character(:), allocatable, intent(out), optional :: errmsg      !< Message.
+   real(R_P), allocatable                 :: u(:,:,:)      !< The planes with their ghosts.
+   integer(I4P)                           :: p, i, j, k, o, k0 !< Reach, counters, first plane.
+   real(R_P)                              :: w(3)          !< 1 / dx^2 per axis (0 along a null one).
+
+   p = self%dg_order
+   call self%cg_padded(x, p, u, stat, errmsg) ; if (stat /= ELISHA_OK) return
+   k0 = self%cz(self%comm%rank)
+   w = 0._R_P
+   where (.not.self%null_xyz) w = 1._R_P / self%dxyz**2
+   do k=1, size(x, dim=3)
+      do j=1, self%n(2)
+         do i=1, self%n(1)
+            y(i,j,k) = 0._R_P
+            do o=-p, p
+               y(i,j,k) = y(i,j,k) + self%stencil(o) * (w(1) * u(i+o,j,k0+k) + w(2) * u(i,j+o,k0+k) + &
+                                                        w(3) * u(i,j,k0+k+o))
+            enddo
+         enddo
+      enddo
+   enddo
+   endsubroutine cg_apply_wide
+
+   subroutine cg_precondition(self, r, z, stat, errmsg)
+   !< Distributed CG: `z = M^-1 r` (precondition), each parity sub-problem a slab solver: its target planes built from
+   !< the sub-lattice planes of r (requested from their owners) by its maps (the extension of its kinds), transformed
+   !< (`slab_transform`), and every owned plane of the sub-problem's parity fetched back from the slab owner.
+   class(elisha_spectral_solver_object), intent(inout)         :: self        !< The solver.
+   real(R_P),                 intent(in)            :: r(1:,1:,1:) !< Residual, this rank's planes.
+   real(R_P),                 intent(inout)         :: z(1:,1:,1:) !< Correction, this rank's planes.
+   integer(I4P),              intent(out)           :: stat        !< Status.
+   character(:), allocatable, intent(out), optional :: errmsg      !< Message.
+   integer(I4P), allocatable :: key(:), own(:), srcidx(:) !< Requests, source plane -> request.
+   real(R_P),    allocatable :: recv(:,:)                 !< Planes received.
+   integer(I4P)              :: c, me, k0, nzl, ns(3), par(3), nq, t, t1, t2, s1, s2, s3, k, g3, ii, jj, w !< Counters.
+   real(R_P)                 :: sg3, sg23                 !< Signs.
+   class(elisha_spectral_solver_object), pointer :: sb    !< The sub-problem's solver.
+
+   stat = ELISHA_OK
+   me = self%comm%rank ; k0 = self%cz(me) ; nzl = self%cz(me+1) - k0
+   do c=1, self%nsub
+      sb => self%sub(c)%s
+      par = self%sub_par(:,c)
+      ns = sb%n ; w = ns(1) * ns(2)
+      ! forward: the sub-lattice planes the slab owner's target planes map to
+      allocate(srcidx(0:ns(3)-1), key(max(ns(3),1)), own(max(ns(3),1)))
+      srcidx = 0 ; nq = 0
+      do t=sb%zr(me), sb%zr(me+1)-1
+         s3 = sb%tmap(t,3)
+         if (s3 < 0) cycle
+         if (srcidx(s3) > 0) cycle
+         nq = nq + 1 ; srcidx(s3) = nq
+         key(nq) = s3 ; own(nq) = self%cown(glob(s3, par(3)))
+      enddo
+      call self%cg_exchange(nq, key, own, w, pack_sub, recv, stat, errmsg) ; if (stat /= ELISHA_OK) return
+      do k=1, sb%zr(me+1)-sb%zr(me)
+         t = sb%zr(me) + k - 1
+         s3 = sb%tmap(t,3) ; sg3 = sb%tsgn(t,3)
+         if (s3 < 0) then
+            sb%slab_r(:,:,k) = 0._R_P
+            cycle
+         endif
+         do t2=0, sb%m(2)-1
+            s2 = sb%tmap(t2,2) ; sg23 = sg3 * sb%tsgn(t2,2)
+            do t1=0, sb%m(1)-1
+               s1 = sb%tmap(t1,1)
+               if (s1 < 0 .or. s2 < 0) then
+                  sb%slab_r(t1+1,t2+1,k) = 0._R_P
+               else
+                  sb%slab_r(t1+1,t2+1,k) = sg23 * sb%tsgn(t1,1) * recv(s2*ns(1)+s1+1,srcidx(s3))
+               endif
+            enddo
+         enddo
+      enddo
+      deallocate(srcidx, key, own)
+      call sb%slab_transform(factor=1._R_P, stat=stat, errmsg=errmsg) ; if (stat /= ELISHA_OK) return
+      ! return: every owned plane of this parity from the slab owner of its sub-plane
+      allocate(key(max(nzl,1)), own(max(nzl,1)))
+      nq = 0
+      do k=1, nzl
+         g3 = k0 + k - 1
+         if (par(3) >= 0) then
+            if (mod(g3, 2) /= par(3)) cycle
+            s3 = (g3 - par(3)) / 2
+         else
+            s3 = g3
+         endif
+         nq = nq + 1 ; key(nq) = s3 ; own(nq) = sb%zown(s3)
+      enddo
+      call self%cg_exchange(nq, key, own, w, pack_solution, recv, stat, errmsg) ; if (stat /= ELISHA_OK) return
+      nq = 0
+      do k=1, nzl
+         g3 = k0 + k - 1
+         if (par(3) >= 0) then
+            if (mod(g3, 2) /= par(3)) cycle
+         endif
+         nq = nq + 1
+         do jj=1, ns(2)
+            do ii=1, ns(1)
+               z(merge(ii, 2*ii-1+par(1), par(1) < 0),merge(jj, 2*jj-1+par(2), par(2) < 0),k) = recv((jj-1)*ns(1)+ii,nq)
+            enddo
+         enddo
+      enddo
+      deallocate(key, own)
+   enddo
+   contains
+      pure function glob(s, pr) result(g)
+      !< The global plane (0-based) of the sub-plane s (0-based) of parity pr (-1: no split).
+      integer(I4P), intent(in) :: s, pr !< Sub-plane, parity.
+      integer(I4P)             :: g     !< Global plane.
+
+      g = s ; if (pr >= 0) g = 2 * s + pr
+      endfunction glob
+
+      subroutine pack_sub(kk, v)
+      !< The sub-lattice of r on the global plane of the sub-plane kk, i fastest.
+      integer(I4P), intent(in)  :: kk   !< Sub-plane.
+      real(R_P),    intent(out) :: v(:) !< Values.
+      integer(I4P)              :: i_, j_, l_ !< Counters, local plane.
+
+      l_ = glob(kk, par(3)) - k0 + 1
+      do j_=1, ns(2)
+         do i_=1, ns(1)
+            v((j_-1)*ns(1)+i_) = r(merge(i_, 2*i_-1+par(1), par(1) < 0),merge(j_, 2*j_-1+par(2), par(2) < 0),l_)
+         enddo
+      enddo
+      endsubroutine pack_sub
+
+      subroutine pack_solution(kk, v)
+      !< The domain part of the sub-problem's solution on its plane kk (0-based, held here), i fastest.
+      integer(I4P), intent(in)  :: kk   !< Sub-plane.
+      real(R_P),    intent(out) :: v(:) !< Values.
+      integer(I4P)              :: j_   !< Counter.
+
+      do j_=1, ns(2)
+         v((j_-1)*ns(1)+1:j_*ns(1)) = sb%slab_r(1:ns(1),j_,kk-sb%zr(me)+1)
+      enddo
+      endsubroutine pack_solution
+   endsubroutine cg_precondition
+
+   subroutine cg_dot(self, a, b, s, stat, errmsg)
+   !< Distributed CG: `s = sum a b` over the domain, every rank: one partial sum per plane (j, then i), the planes'
+   !< sums gathered and added in plane order, so the value does not depend on the rank count.
+   class(elisha_spectral_solver_object), intent(inout)         :: self        !< The solver.
+   real(R_P),                 intent(in)            :: a(1:,1:,1:) !< This rank's planes.
+   real(R_P),                 intent(in)            :: b(1:,1:,1:) !< This rank's planes.
+   real(R_P),                 intent(out)           :: s           !< Sum.
+   integer(I4P),              intent(out)           :: stat        !< Status.
+   character(:), allocatable, intent(out), optional :: errmsg      !< Message.
+   real(R_P),    allocatable :: ps(:), pall(:)         !< Plane sums, this rank's and all.
+   integer(I4P), allocatable :: cnt(:), dsp(:)         !< Layout.
+   integer(I4P)              :: nzl, i, j, k, r        !< Counters.
+
+   nzl = size(a, dim=3)
+   allocate(ps(max(nzl,1)), pall(self%n(3)), cnt(self%comm%nranks), dsp(self%comm%nranks))
+   do k=1, nzl
+      ps(k) = 0._R_P
+      do j=1, size(a, dim=2)
+         do i=1, size(a, dim=1)
+            ps(k) = ps(k) + a(i,j,k) * b(i,j,k)
+         enddo
+      enddo
+   enddo
+   do r=0, self%comm%nranks-1
+      cnt(r+1) = self%cz(r+1) - self%cz(r) ; dsp(r+1) = self%cz(r)
+   enddo
+   call self%comm%allgatherv_layout_r(ps, nzl, pall, cnt, dsp, stat)
+   if (collective_failed(stat, errmsg, 'elisha_spectral_solver_object%cg_dot')) return
+   s = 0._R_P
+   do k=1, self%n(3)
+      s = s + pall(k)
+   enddo
+   endsubroutine cg_dot
+
+   subroutine cg_exchange(self, nreq, key, owner, w, packer, recv, stat, errmsg)
+   !< Distributed CG: `recv(:,q)`, the `w` values of the item `key(q)` that its owner rank `owner(q)` packs
+   !< (`packer(key, v)` on the owner). Collective (every rank calls it, with its own requests, possibly none).
+   class(elisha_spectral_solver_object), intent(inout)         :: self          !< The solver.
+   integer(I4P),              intent(in)            :: nreq          !< Requests of this rank.
+   integer(I4P),              intent(in)            :: key(1:)       !< Their keys.
+   integer(I4P),              intent(in)            :: owner(1:)     !< Their owner ranks.
+   integer(I4P),              intent(in)            :: w             !< Values per item.
+   procedure(pack_item)                             :: packer        !< Packs an owned item.
+   real(R_P), allocatable,    intent(inout)         :: recv(:,:)     !< Items received [w,nreq].
+   integer(I4P),              intent(out)           :: stat          !< Status.
+   character(:), allocatable, intent(out), optional :: errmsg        !< Message.
+   integer(I4P), allocatable :: sc(:), sd(:), rc(:), rd(:), fill(:), pos(:), skey(:), rkey(:), c1(:), d1(:), c2(:), d2(:)
+   real(R_P),    allocatable :: sval(:), rval(:)       !< Items served and received.
+   integer(I4P)              :: nr, r, q, c            !< Counters.
+   character(*), parameter   :: HERE='elisha_spectral_solver_object%cg_exchange' !< For the messages.
+
+   nr = self%comm%nranks
+   allocate(sc(0:nr-1), sd(0:nr-1), rc(0:nr-1), rd(0:nr-1), fill(0:nr-1), pos(max(nreq,1)))
+   sc = 0
+   do q=1, nreq
+      sc(owner(q)) = sc(owner(q)) + 1
+   enddo
+   call self%comm%alltoall_i4(sc, rc, stat)
+   if (collective_failed(stat, errmsg, HERE)) return
+   sd(0) = 0 ; rd(0) = 0
+   do r=1, nr-1
+      sd(r) = sd(r-1) + sc(r-1) ; rd(r) = rd(r-1) + rc(r-1)
+   enddo
+   allocate(skey(max(nreq,1)), rkey(max(sum(rc),1)))
+   fill = sd
+   do q=1, nreq
+      c = fill(owner(q)) ; fill(owner(q)) = fill(owner(q)) + 1
+      skey(c+1) = key(q) ; pos(q) = c
+   enddo
+   call self%comm%alltoallv_i4(skey, sc, sd, rkey, rc, rd, stat)
+   if (collective_failed(stat, errmsg, HERE)) return
+   allocate(sval(max(w*sum(rc),1)), rval(max(w*nreq,1)))
+   do c=0, sum(rc)-1
+      call packer(rkey(c+1), sval(w*c+1:w*c+w))
+   enddo
+   c1 = w * rc ; d1 = w * rd ; c2 = w * sc ; d2 = w * sd
+   call self%comm%alltoallv_r(sval, c1, d1, rval, c2, d2, stat)
+   if (collective_failed(stat, errmsg, HERE)) return
+   if (allocated(recv)) deallocate(recv)
+   allocate(recv(w,max(nreq,1)))
+   do q=1, nreq
+      recv(:,q) = rval(w*pos(q)+1:w*pos(q)+w)
+   enddo
+   endsubroutine cg_exchange
 
    subroutine subtract_free_ghosts(self, f)
    !< Rank 0, E3c: `f <- f - D(G) u_g` on the interior, u_g the free-space ghost slabs (`g_free`) and zero inside.

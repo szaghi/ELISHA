@@ -244,7 +244,7 @@ contains
    ! the setups: the same backend, boundaries, operator and root cap
    call a%setup(grid=grid, field=field, isolated=iso, backend=path, bc=bc, dg_order=dg_order, root_cells=root_cells)
    call e%setup(mesh, c, stat, msg, path=path, isolated=isolated, bc=bc, dg_order=dg_order, root_cells=root_cells, &
-                vcycle=ELISHA_VCYCLE_ADAM, free_direct=.true.)
+                vcycle=ELISHA_VCYCLE_ADAM, free_direct=.true., cg_rank0=.true.)
    if (stat /= ELISHA_OK) then
       call fail(label//': setup: '//msg)
       return

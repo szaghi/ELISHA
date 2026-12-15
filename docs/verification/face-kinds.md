@@ -11,7 +11,8 @@ different at the two ends of an axis, zero-ghost and free-space faces, and the w
 centred first derivative composed with itself, which PRISM applies. The spectral solver extends the source per axis
 (odd about a Dirichlet face, even about a Neumann one, over $2n$ cells, or $4n$ when the faces differ; odd about the
 ghost centres, $2(n+1)$ cells, for ghost-Dirichlet) and transforms the extension periodically; zero-ghost and
-free-space faces with D(G) are solved by CG on rank 0, preconditioned by the $p = 2$ operator inverted exactly
+free-space faces with D(G) are solved by CG, distributed over z-planes (on rank 0 with `cg_rank0`), preconditioned by
+the $p = 2$ operator inverted exactly
 ([the spectral solver](/reference/spectral#problems-and-methods)). The driver applies the operators itself, from
 sources it shares no code with: the D1 coefficients come from GIDEON's generated rows (`gideon_tables`), PRISM's
 gradient and divergence from GIDEON's centred FD and FV operators, never from ELISHA's own stencil.

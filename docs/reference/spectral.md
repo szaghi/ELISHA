@@ -77,7 +77,8 @@ source and compares bit patterns of the potential with every ghost layer, and of
 - every face-kind family, and a mix across axes;
 - isolated;
 - D(G) for p = 2..8, with and without faces;
-- the CG of zero and free ghosts;
+- the CG of zero and free ghosts (on rank 0, `cg_rank0`: the distributed CG, the default, sums and transforms in
+  another order);
 - the redundant root;
 - the ghost-Dirichlet root;
 - the rank-0 FFT path.

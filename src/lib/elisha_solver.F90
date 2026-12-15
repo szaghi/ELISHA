@@ -196,7 +196,8 @@ contains
    endsubroutine reset_wall
 
    subroutine setup(self, mesh, comm, stat, errmsg, path, isolated, bc, dg_order, tolerance, max_iterations, root_cells, &
-                    spectral_mold, hierarchical_mold, level_operator, vcycle, assembly, free_direct)
+                    spectral_mold, hierarchical_mold, level_operator, vcycle, assembly, free_direct, &
+                    cg_rank0)
    !< Choose and set up the solver for the current mesh: call it on the initial mesh and after every regrid (it rebuilds
    !< the solver). Collective over `comm`, which the solver keeps (a copy: the caller frees the communicator after
    !< `destroy`). The mesh is validated here (collectively) unless the caller did it.
@@ -243,6 +244,10 @@ contains
                                                                                          !< the direct sum instead of
                                                                                          !< the FFT (ELISHA #8; default
                                                                                          !< false).
+   logical,                                         intent(in),  optional :: cg_rank0    !< Spectral, the CG of zero/free
+                                                                                        !< ghosts on rank 0 (ADAM's way,
+                                                                                        !< the parity tests); default
+                                                                                        !< .false.: distributed over z-planes.
    integer(I4P)                                                           :: path_     !< The path asked.
    integer(I4P)                                                           :: dg_order_ !< The operator's order.
    integer(I4P)                                                           :: bc_(2,3)  !< The kinds (periodic if none).
@@ -292,6 +297,7 @@ contains
          allocate(elisha_spectral_solver_object :: self%spectral)
       endif
       if (present(free_direct)) self%spectral%free_direct = free_direct
+      if (present(cg_rank0))    self%spectral%cg_rank0    = cg_rank0
       call self%spectral%setup(mesh=mesh, comm=comm, stat=stat, errmsg=errmsg, isolated=isolated, bc=bc, &
                                dg_order=dg_order)
       if (stat /= ELISHA_OK) then

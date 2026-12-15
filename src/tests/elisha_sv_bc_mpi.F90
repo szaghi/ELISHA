@@ -321,8 +321,9 @@ else
       bcx = reshape([F,F, F,F, P,P], [2,3])
       n3a = [3,3,1] ; n3b = [4,4,1]
       call check_free_fft('2-D F/F F/F    ', bcx, 4_I4P, n3a, n3b, .true.)
-      call leg_row('E3c FFT = direct ', '3 configurations, the potential with its ghosts, max |FFT - direct| / max '// &
-                   fmt(lmax(1))//' (<= '//fmt(TOL_DISCRETE)//')')
+      call leg_row('E3c FFT = direct ', '3 configurations x 3 ways (FFT or direct, distributed or rank-0 CG), the '// &
+                   'potential with its ghosts, max |way - direct rank-0| / max '//fmt(lmax(1))//' (<= '// &
+                   fmt(TOL_DISCRETE)//')')
       call check_refusal('free-compact')
    endif
    ! the D/D orders against the continuum: wide p = 4 and compact
@@ -760,7 +761,9 @@ contains
 
    subroutine check_free_fft(label, bc, p_, nblk, nijk, null_z)
    !< E3c, ELISHA #8: the same solve with the free ghosts by the FFT convolution (the default) and by the direct sum
-   !< (`free_direct`), an off-centre source: the returned potential, ghosts included, equal to `TOL_DISCRETE` relative.
+   !< (`free_direct`), each with the distributed CG (the default) and the rank-0 one (`cg_rank0`), an off-centre source:
+   !< the returned potential, ghosts included, of the three against the first version's (direct sum, rank-0 CG) equal to
+   !< `TOL_DISCRETE` relative.
    character(*), intent(in) :: label   !< Configuration label.
    integer(I4P), intent(in) :: bc(2,3) !< Kinds per face [lo/hi, axis].
    integer(I4P), intent(in) :: p_      !< Order.
@@ -781,7 +784,7 @@ contains
    gw = p_
    dxyz = L / ncell
    call round_robin(nblk, coords, nbl)
-   allocate(buf(max(nbl*product(nijk),1)), out(max(nbl*product(nijk+2*gw),1),2))
+   allocate(buf(max(nbl*product(nijk),1)), out(max(nbl*product(nijk+2*gw),1),4))
    cc = 0
    do b=1, nbl ! a Gaussian charge off the centre, and a weak smooth background
       do k=1, nijk(3)
@@ -795,12 +798,13 @@ contains
          enddo
       enddo
    enddo
-   do way=1, 2
+   do way=1, 4 ! FFT, direct sum; distributed CG, then rank-0 CG
       call new_fft(solver)
+      solver%cg_rank0 = way >= 3
       call solver%initialize_blocks(nblk=nblk, nijk=nijk, ngc=gw, dxyz=dxyz, level=0_I4P, null_xyz=nulls,     &
                                     isolated=.false., comm=c, stat=stat, errmsg=msg, bc=bc, dg_order=p_)
       if (failed('initialize_blocks')) return
-      solver%free_direct = way == 2
+      solver%free_direct = mod(way, 2) == 0
       out(:,way) = 0._R_P
       call solver%solve_blocks(nbl=nbl, coords=coords, buf=buf, factor=FACTOR, gw=gw, out=out(:,way), stat=stat, &
                                errmsg=msg)
@@ -808,12 +812,14 @@ contains
       call solver%destroy
       deallocate(solver)
    enddo
-   e = [maxval(abs(out(:,1) - out(:,2))), maxval(abs(out(:,2)))]
+   e = [max(maxval(abs(out(:,1) - out(:,4))), maxval(abs(out(:,2) - out(:,4))), maxval(abs(out(:,3) - out(:,4)))), &
+        maxval(abs(out(:,4)))]
    call c%max_real8(e, stat)
    e(1) = e(1) / e(2)
    ok = e(1) <= TOL_DISCRETE
    call leg_add(e(1), 0._R_P, ok, 0_I4P)
-   if (c%rank == 0) print '(A)', '   D(G) p = '//itoa(p_)//' '//label//': FFT against the direct sum '//fmt(e(1))// &
+   if (c%rank == 0) print '(A)', '   D(G) p = '//itoa(p_)//' '//label//': the ways against the direct sum, rank-0 CG '// &
+      fmt(e(1))// &
       merge(' ok  ', ' FAIL', ok)
    endsubroutine check_free_fft
 

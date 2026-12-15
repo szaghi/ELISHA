@@ -218,6 +218,7 @@ contains
       call adam%solve_packed(field=field, buf=buf, factor=FACTOR, phi=pa)
    endif
    eli%free_direct = .true. ! ADAM's direct sum (the FFT default equals it to round-off, ELISHA #8)
+   eli%cg_rank0 = .true.    ! ADAM's rank-0 CG (the distributed default equals it to round-off)
    call eli%setup(mesh, c, stat, msg, isolated=isolated, bc=bc, dg_order=int(dgo, I4P))
    if (stat /= ELISHA_OK) then
       call fail(label//': setup: '//msg) ; return
@@ -274,6 +275,7 @@ contains
                                   null_xyz=null, isolated=isolated, dirichlet=dirichlet, bc=bc, dg_order=dg_order, &
                                   axis_dg_order=ado, redundant=redundant)
       eli%free_direct = .true. ! ADAM's direct sum (ELISHA #8)
+      eli%cg_rank0 = .true.    ! ADAM's rank-0 CG
       call eli%initialize_blocks(nblk=int(nblk, I4P), nijk=int(nijk, I4P), ngc=int(ngc, I4P), dxyz=dxyz, level=0_I4P, &
                                  null_xyz=null, isolated=isolated, comm=c, stat=stat, errmsg=msg, dirichlet=dirichlet, &
                                  bc=bc, dg_order=dg_order, axis_dg_order=ado, redundant=redundant)
@@ -282,6 +284,7 @@ contains
                                   null_xyz=null, isolated=isolated, dirichlet=dirichlet, bc=bc, dg_order=dg_order, &
                                   redundant=redundant)
       eli%free_direct = .true. ! ADAM's direct sum (ELISHA #8)
+      eli%cg_rank0 = .true.    ! ADAM's rank-0 CG
       call eli%initialize_blocks(nblk=int(nblk, I4P), nijk=int(nijk, I4P), ngc=int(ngc, I4P), dxyz=dxyz, level=0_I4P, &
                                  null_xyz=null, isolated=isolated, comm=c, stat=stat, errmsg=msg, dirichlet=dirichlet, &
                                  bc=bc, dg_order=dg_order, redundant=redundant)

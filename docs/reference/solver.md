@@ -10,7 +10,7 @@ the path is an argument, a backend is a mold, and what clients read from the sol
 
 | Procedure | Role |
 |-----------|------|
-| `setup(mesh, comm, stat, errmsg[, path][, isolated][, bc][, dg_order][, tolerance][, max_iterations][, root_cells][, spectral_mold][, hierarchical_mold][, level_operator][, vcycle][, assembly][, free_direct])` | Choose the path for the mesh and set up its solver; called on the initial mesh and after every regrid |
+| `setup(mesh, comm, stat, errmsg[, path][, isolated][, bc][, dg_order][, tolerance][, max_iterations][, root_cells][, spectral_mold][, hierarchical_mold][, level_operator][, vcycle][, assembly][, free_direct][, cg_rank0])` | Choose the path for the mesh and set up its solver; called on the initial mesh and after every regrid |
 | `solve_packed(mesh, buf, factor, phi, stat, errmsg[, energy][, ghost][, on_device])` | Solve for `phi` from the packed interior source; the ghost layers of `phi` filled (below) |
 | `diagnostics()` | An `elisha_diagnostics_object`: the path, iterations, residual, tolerance, CG flag, wall times |
 | `path()`, `is_hierarchical()` | The path in use (`ELISHA_PATH_SPECTRAL`, `ELISHA_PATH_HIERARCHICAL`; 0 before setup) |
@@ -41,6 +41,7 @@ caller already did, so it knows the leaf levels over every rank, then chooses th
 | `vcycle` | `ELISHA_VCYCLE_SYMMETRIC` (default) or `ELISHA_VCYCLE_ADAM` (ADAM's V-cycle, not symmetric on AMR, for the bitwise parity with ADAM): [the symmetric V-cycle](/reference/hierarchical#the-symmetric-v-cycle); `ELISHA_ERR_ARGUMENT` otherwise | hierarchical |
 | `assembly` | `ELISHA_ASSEMBLY_HOST` (the host solver's only one) or `ELISHA_ASSEMBLY_DEVICE` (the OpenACC backend's default): where the hierarchical solver assembles a solve's right-hand side, ghost values and energy ([the device backends](/reference/device#the-root-on-the-device-and-device-resident-arrays-m7-audit-c4)); `ELISHA_ERR_ARGUMENT` otherwise | hierarchical |
 | `free_direct` | `.true.`: free-space ghosts (`ELISHA_BC_FREE_GHOSTS`) by the direct sum, ADAM's way (the parity tests take it); default `.false.`, by FFT on the distributed slab transform, the same values to round-off at O(N log N) (ELISHA #8, [the spectral solver](/reference/spectral)) | spectral |
+| `cg_rank0` | `.true.`: the CG of zero- and free-ghost faces with D(G) on rank 0 over the gathered source, ADAM's way (the parity tests take it); default `.false.`, distributed over z-planes: no rank holds a global array, the iterates do not depend on the rank count, the values the rank-0 CG's to its tolerance ([the spectral solver](/reference/spectral)) | spectral |
 | `spectral_mold` | The spectral solver's type, and on the hierarchical path the type of its root (default: the host FFTW solver) | both |
 | `hierarchical_mold` | The hierarchical solver's type (default: the host one) | hierarchical |
 
