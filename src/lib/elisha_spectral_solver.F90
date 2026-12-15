@@ -103,10 +103,11 @@ module elisha_spectral_solver
 !< holds the continuum free-space potential of the source, `g(x) = -sum_y factor f(y) dV / (4 pi |x - y|)`. The
 !< operator is the zero-ghost one (the two kinds mix on an axis, and share the CG path and its preconditioner); the
 !< ghost values move to the right-hand side, `D(G)_0 u = factor f - D(G) u_g` (u_g: g in the ghost slabs, zero
-!< inside), and the returned ghost layers carry g. Rank 0 computes g from the gathered source (`free_ghosts`), so the
-!< values do not depend on the decomposition: by FFT, the convolution with the continuum kernel 1/|x - y| over the
-!< source zero-padded to at least 2 (n + ghost depth) cells per axis (ELISHA #8, Hockney-Eastwood; the direct sum's
-!< values to round-off, O(N log N)); `free_direct` keeps the first version's direct sum, O(ghost-slab cells x cells).
+!< inside), and the returned ghost layers carry g. g is the convolution with the continuum kernel 1/|x - y| of the
+!< source zero-padded to at least 2 (n + ghost depth) cells per axis, by FFT on the distributed slab transform
+!< (`free_ghosts_slab`: ELISHA #8, Hockney-Eastwood; the direct sum's values to round-off, O(N log N), each rank holding
+!< its planes of the padded array), its ghost slabs sent to rank 0; the values do not depend on the decomposition.
+!< `free_direct` keeps the first version's direct sum on rank 0 (`free_ghosts`), O(ghost-slab cells x cells).
 !< The wide D(G) only.
 !< Edges and corners of the ghost region stay zero: D(G) reads along the axis lines only.
 !<
@@ -159,7 +160,10 @@ type :: elisha_spectral_solver_object
    logical                   :: free=.false.           !< Some face has free-space ghosts (E3c).
    real(R_P), allocatable    :: g_free(:,:,:)          !< Rank 0, E3c: the free-space ghost slabs, zero elsewhere.
    logical                   :: free_direct=.false.    !< E3c: the ghost slabs by the direct sum (the first version,
-                                                       !< O(ghost cells x cells)), else by the FFT convolution (#8).
+                                                       !< O(ghost cells x cells)), else by the FFT convolution (#8)
+                                                       !< on the distributed slab transform.
+   logical                   :: continuum=.false.      !< Isolated slab kernel: the continuum 1 / |o h| (the free-space
+                                                       !< ghosts' convolver), else the lattice Green's function.
    logical                   :: null_xyz(3)=.false.    !< Null directions.
    real(R_P)                 :: stencil(-8:8)=0._R_P   !< The 1-D D1 D1 stencil (times h^2), offsets -p..p.
    real(R_P)                 :: tolerance=1.e-12_R_P   !< Relative max-norm residual to stop.
@@ -223,7 +227,8 @@ type :: elisha_spectral_solver_object
       procedure, pass(self), private :: fill_ghosts    !< Rank 0: the ghost layers of a padded array by the faces.
       procedure, pass(self), private :: precondition   !< Rank 0: z = M^-1 r, the sub-lattice solves (E2b).
       procedure, pass(self), private :: solve_pcg      !< Rank 0: f_global <- factor D(G)^-1 f_global by PCG (E2b).
-      procedure, pass(self), private :: free_ghosts    !< Rank 0: g_free, the free-space ghost slabs (E3c).
+      procedure, pass(self), private :: free_ghosts    !< Rank 0: g_free by the direct sum (E3c, free_direct).
+      procedure, pass(self), private :: free_ghosts_slab !< g_free by the FFT on the slab transform (E3c).
       procedure, pass(self), private :: subtract_free_ghosts !< Rank 0: f <- f - D(G) u_g (E3c).
       procedure, pass(self), private :: put_free_ghosts      !< Rank 0: the free-space ghost slabs into a padded array.
       procedure, pass(self), private :: solve_everywhere     !< `solve_blocks` with `redundant`: every rank solves.
@@ -383,7 +388,7 @@ contains
    endif
    if (allocated(self%sub_par))  deallocate(self%sub_par)
    if (allocated(self%g_free))   deallocate(self%g_free)
-   self%free = .false.
+   self%free = .false. ; self%continuum = .false.
    self%pcg = .false. ; self%nsub = 0_I4P ; self%iterations = 0_I4P ; self%residual = 0._R_P
    self%converged = .true.
    self%dg_order = 0_I4P ; self%axis_order = 0_I4P ; self%stencil = 0._R_P ; self%null_xyz = .false.
@@ -849,6 +854,12 @@ contains
       call elisha_set_error(stat, errmsg, ELISHA_ERR_SHAPE, HERE//': the packed output is too short')
    call agree_status(self%comm, stat, errmsg, HERE)
    if (stat /= ELISHA_OK) return
+   ! E3c by the FFT: the free-space ghost slabs on the distributed slab transform, collective, to rank 0
+   if (self%free .and. .not.self%free_direct) then
+      call self%free_ghosts_slab(nbl=nbl, coords=coords, buf=buf, factor=factor, gd=max(gw, self%dg_order), &
+                                 stat=stat, errmsg=errmsg)
+      if (stat /= ELISHA_OK) return
+   endif
    ! gather to rank 0
    allocate(counts(nr), displs(nr), rcounts(nr), rdispls(nr))
    counts = 0 ; displs = 0 ; rcounts = 0 ; rdispls = 0
@@ -889,7 +900,8 @@ contains
       enddo
       if (self%extended) call self%extend_global
       if (present(energy)) self%f_source = self%f_global
-      if (self%free) call self%free_ghosts(factor=factor, gd=max(gw, self%dg_order), stat=stat, errmsg=errmsg)
+      if (self%free .and. self%free_direct) &
+         call self%free_ghosts(factor=factor, gd=max(gw, self%dg_order), stat=stat, errmsg=errmsg)
       if (stat == ELISHA_OK) then
          if (self%pcg) then
             call self%solve_pcg(factor=factor, stat=stat, errmsg=errmsg)
@@ -1077,8 +1089,10 @@ contains
    contains
       subroutine slab_kernel
       !< Isolated: the kernel `h^2 G(o)` on this rank's planes (offsets wrapped into (-m/2, m/2]), transformed as the
-      !< source is, its spectrum over prod(m) kept in the pencil layout (real: the kernel is even).
+      !< source is, its spectrum over prod(m) kept in the pencil layout (real: the kernel is even). With `continuum`
+      !< (the free-space ghosts' convolver) the kernel is `1 / |o h|`, zero at the offset 0 (never read).
       integer(I4P) :: o(3), i, j, k !< Offset, counters.
+      real(R_P)    :: r2            !< Squared distance (continuum).
 
       do k=1, nzl
          o(3) = self%zr(me) + k - 1 ; if (o(3) > self%m(3) / 2) o(3) = o(3) - self%m(3)
@@ -1086,7 +1100,13 @@ contains
             o(2) = j - 1 ; if (o(2) > self%m(2) / 2) o(2) = o(2) - self%m(2)
             do i=1, self%m(1)
                o(1) = i - 1 ; if (o(1) > self%m(1) / 2) o(1) = o(1) - self%m(1)
-               self%slab_r(i,j,k) = self%dxyz(1)**2 * elisha_lattice_green(o)
+               if (self%continuum) then
+                  r2 = sum((real(o, R_P) * self%dxyz)**2)
+                  self%slab_r(i,j,k) = 0._R_P
+                  if (r2 > 0._R_P) self%slab_r(i,j,k) = 1._R_P / sqrt(r2)
+               else
+                  self%slab_r(i,j,k) = self%dxyz(1)**2 * elisha_lattice_green(o)
+               endif
             enddo
          enddo
       enddo
@@ -1710,20 +1730,11 @@ contains
    endsubroutine solve_pcg
 
    subroutine free_ghosts(self, factor, gd, stat, errmsg)
-   !< Rank 0, E3c: `g_free`, to depth `gd`, the ghost slab of every free-space face (the cells outside along that face's
-   !< axis, inside along the others): the continuum free-space potential of the gathered source,
-   !< `g(x) = -sum_y factor f(y) dV / (4 pi |x - y|)` over the interior cell centres, as PRISM's exact/open face.
-   !<
-   !< **The sum as a convolution (ELISHA #8).** `g` is the aperiodic convolution of the source with the kernel
-   !< `K(o) = 1 / |o h|` (o the integer offset, h the spacing per axis), and a ghost cell is never an interior one, so
-   !< the offset 0 (the kernel's singular value) never enters a ghost value. The convolver (a solver of this solver's
-   !< own type: FFTW on the host, cuFFT on a device backend; made and freed in every call, so that its arrays, 8 times
-   !< the domain, do not stay beside the CG's) holds the source zero-padded to `m >= 2 (n + gd)`
-   !< cells per active axis (13-smooth, as the isolated solver) and the spectrum of `K` wrapped into `(-m/2, m/2]`: the
-   !< circular convolution equals the aperiodic one on every cell from `1 - gd` to `n + gd`, the largest offset
-   !< `n + gd - 1` staying below `m / 2`. Hockney and Eastwood's padding with the continuum kernel instead of a lattice
-   !< Green's function: the values are the direct sum's to round-off, for any spacing and in 2-D (a null axis takes
-   !< one cell, offset 0), at O(m log m) instead of O(ghost cells x cells). `free_direct` keeps the direct sum.
+   !< Rank 0, E3c with `free_direct`: `g_free`, to depth `gd`, the ghost slab of every free-space face (the cells
+   !< outside along that face's axis, inside along the others): the continuum free-space potential of the gathered
+   !< source, `g(x) = -sum_y factor f(y) dV / (4 pi |x - y|)` over the interior cell centres, as PRISM's exact/open
+   !< face, by the direct sum (the first version, O(ghost-slab cells x cells)). Without `free_direct` the same values
+   !< come from the FFT convolution on the distributed slab transform (`free_ghosts_slab`).
    class(elisha_spectral_solver_object), intent(inout)         :: self   !< The solver.
    real(R_P),                            intent(in)            :: factor !< Source factor.
    integer(I4P),                         intent(in)            :: gd     !< Ghost layers.
@@ -1733,25 +1744,13 @@ contains
    real(R_P)                                :: s, dz2, dyz2 !< Partial sum, squared distances.
    integer(I4P)                             :: lo(3), hi(3) !< The slab.
    integer(I4P)                             :: d, side, i, j, k, ii, jj, kk !< Counters.
-   class(elisha_spectral_solver_object), allocatable :: cv !< The convolver (see above).
 
    stat = ELISHA_OK
+   if (.false. .and. present(errmsg)) errmsg = '' ! no failure path: the direct sum
    if (allocated(self%g_free)) deallocate(self%g_free)
    allocate(self%g_free(1-gd:self%n(1)+gd,1-gd:self%n(2)+gd,1-gd:self%n(3)+gd))
    self%g_free = 0._R_P
    c = -factor * product(self%dxyz) / (4._R_P * acos(-1._R_P))
-   if (.not.self%free_direct) then
-      allocate(cv, mold=self)
-      call make_convolver(stat, errmsg)
-      if (stat == ELISHA_OK) then
-         cv%f_global(1:self%n(1),1:self%n(2),1:self%n(3)) = self%f_global(1:self%n(1),1:self%n(2),1:self%n(3))
-         call cv%transform(factor=c, stat=stat, errmsg=errmsg)
-      endif
-      if (stat /= ELISHA_OK) then
-         call cv%destroy
-         return
-      endif
-   endif
    do d=1, 3
       if (self%null_xyz(d)) cycle
       do side=1, 2
@@ -1761,17 +1760,6 @@ contains
             lo(d) = 1 - gd ; hi(d) = 0
          else
             lo(d) = self%n(d) + 1 ; hi(d) = self%n(d) + gd
-         endif
-         if (.not.self%free_direct) then ! the padded array wraps the low ghosts to its end
-            do k=lo(3), hi(3)
-               do j=lo(2), hi(2)
-                  do i=lo(1), hi(1)
-                     self%g_free(i,j,k) = cv%f_global(modulo(i - 1, cv%m(1)) + 1, modulo(j - 1, cv%m(2)) + 1, &
-                                                      modulo(k - 1, cv%m(3)) + 1)
-                  enddo
-               enddo
-            enddo
-            cycle
          endif
          do k=lo(3), hi(3)
             do j=lo(2), hi(2)
@@ -1792,50 +1780,182 @@ contains
          enddo
       enddo
    enddo
-   if (allocated(cv)) call cv%destroy
-   contains
-      subroutine make_convolver(stat_, errmsg_)
-      !< The convolver for depth `gd`: padded sizes, plans (the backend's), the kernel's spectrum (`transform_kernel`).
-      !< Rank 0 only and not collective: no solver setup, which agrees over the ranks.
-      integer(I4P),              intent(out)           :: stat_   !< Status.
-      character(:), allocatable, intent(out), optional :: errmsg_ !< Message.
-      real(R_P)                                        :: r2      !< Squared distance.
-      integer(I4P)                                     :: o(3)    !< Offset.
-      integer(I4P)                                     :: d_, i_, j_, k_ !< Counters.
+   endsubroutine free_ghosts
 
-      cv%comm = self%comm
-      cv%isolated = .true.
-      cv%null_xyz = self%null_xyz
-      cv%dxyz = self%dxyz
-      cv%n = self%n
-      do d_=1, 3
-         cv%m(d_) = 1_I4P
-         if (.not.self%null_xyz(d_)) cv%m(d_) = elisha_smooth_size(2_I4P * (self%n(d_) + gd))
+   subroutine free_ghosts_slab(self, nbl, coords, buf, factor, gd, stat, errmsg)
+   !< E3c by the FFT (ELISHA #8, then distributed): `g_free` on rank 0, to depth `gd`, the ghost slab of every
+   !< free-space face, `g(x) = -sum_y factor f(y) dV / (4 pi |x - y|)` over the interior cell centres. Collective.
+   !<
+   !< **The sum as a convolution.** `g` is the aperiodic convolution of the source with the kernel `K(o) = 1 / |o h|`
+   !< (o the integer offset, h the spacing per axis), and a ghost cell is never an interior one, so the offset 0 (the
+   !< kernel's singular value) never enters a ghost value. The convolver is an isolated solver of this solver's own
+   !< type (FFTW on the host, cuFFT on a device backend) on the distributed slab transform (E5d): the source zero-padded
+   !< to `m >= 2 (n + gd)` cells per active axis (13-smooth) and the spectrum of `K` wrapped into `(-m/2, m/2]`, so the
+   !< circular convolution equals the aperiodic one on every cell from `1 - gd` to `n + gd` (the largest offset,
+   !< `n + gd - 1`, stays below `m / 2`): Hockney and Eastwood's padding with the continuum kernel, the direct sum's
+   !< values to round-off, for any spacing and in 2-D (a null axis takes one cell, offset 0). Each rank holds its
+   !< z-planes of the padded array (about `prod(m) / ranks` cells, made and freed in every call): no rank holds the
+   !< padded domain, which on rank 0 (ELISHA #8) bounded the grid by one device's memory. The blocks send their planes
+   !< to the slab owners and fetch their windows back (`solve_slabs`); each rank keeps the cells of its blocks that lie
+   !< in a free-space ghost slab and sends them to rank 0 (the CG's right-hand side, `subtract_free_ghosts`). The
+   !< values do not depend on the rank count (one plan per plane and per row of lines).
+   class(elisha_spectral_solver_object), intent(inout)         :: self          !< The solver.
+   integer(I4P),                         intent(in)            :: nbl           !< Blocks of this rank.
+   integer(I4P),                         intent(in)            :: coords(1:,1:) !< Block coordinates [3,nbl].
+   real(R_P),                            intent(in)            :: buf(1:)       !< Packed interior source of this rank.
+   real(R_P),                            intent(in)            :: factor        !< Source factor.
+   integer(I4P),                         intent(in)            :: gd            !< Ghost layers.
+   integer(I4P),                         intent(out)           :: stat          !< Status.
+   character(:), allocatable,            intent(out), optional :: errmsg        !< Message.
+   class(elisha_spectral_solver_object), allocatable :: cv     !< The convolver.
+   real(R_P),    allocatable :: win(:)                 !< This rank's block windows, ghosts included.
+   real(R_P),    allocatable :: sval(:), rval(:)       !< The ghost-slab values, sent and (rank 0) received.
+   integer(I4P), allocatable :: shdr(:), rhdr(:)       !< Their headers: axis, side, block coordinates.
+   integer(I4P), allocatable :: cnt(:), rc(:), rd(:)   !< Rank 0: counts and displacements per rank.
+   integer(I4P)              :: nblk(3), wb(3), lo(3), hi(3) !< Blocks per axis, window extents, slab range.
+   integer(I4P)              :: nf, nv, nr, d, side, b, i, j, k, c, e0, r, hf, tf, tv !< Counters.
+   real(R_P)                 :: cf                     !< -factor dV / (4 pi).
+   character(*), parameter   :: HERE='elisha_spectral_solver_object%free_ghosts_slab' !< For the messages.
+
+   stat = ELISHA_OK
+   nr = self%comm%nranks
+   cf = -factor * product(self%dxyz) / (4._R_P * acos(-1._R_P))
+   ! the convolver: an isolated slab solver with the continuum kernel, sized for depth gd
+   allocate(cv, mold=self)
+   cv%comm = self%comm
+   cv%isolated = .true.
+   cv%continuum = .true.
+   cv%null_xyz = self%null_xyz
+   cv%dxyz = self%dxyz
+   cv%n = self%n
+   cv%nijk = self%nijk
+   cv%ngc = gd
+   cv%level = self%level
+   do d=1, 3
+      cv%m(d) = 1_I4P
+      if (.not.self%null_xyz(d)) cv%m(d) = elisha_smooth_size(2_I4P * (self%n(d) + gd))
+   enddo
+   cv%nt = cv%m
+   allocate(cv%lam1(0:cv%m(1)/2), cv%lam2(0:cv%m(2)-1), cv%lam3(0:cv%m(3)-1)) ! unused (isolated), a backend
+   cv%lam1 = 0._R_P ; cv%lam2 = 0._R_P ; cv%lam3 = 0._R_P                     ! may place them
+   cv%slab = .true.
+   cv%is_initialized = .true. ! destroy frees the plans of an initialised solver only
+   call cv%slab_setup(stat, errmsg)
+   call agree_status(self%comm, stat, errmsg, HERE)
+   if (stat == ELISHA_OK) then
+      wb = self%nijk + 2 * gd
+      allocate(win(max(nbl*product(wb),1)))
+      call cv%solve_slabs(nbl=nbl, coords=coords, buf=buf, factor=cf, gw=gd, out=win, stat=stat, errmsg=errmsg)
+   endif
+   call cv%destroy
+   deallocate(cv)
+   if (stat /= ELISHA_OK) return
+   ! this rank's cells in the free-space ghost slabs (the blocks on a free face; edges and corners stay zero)
+   nblk = self%n / self%nijk
+   nf = 0 ; nv = 0
+   do b=1, nbl
+      do d=1, 3
+         do side=1, 2
+            if (.not.on_free_face(b, d, side)) cycle
+            nf = nf + 1 ; nv = nv + gd * (product(self%nijk) / self%nijk(d))
+         enddo
       enddo
-      cv%nt = cv%m
-      allocate(cv%lam1(0:cv%m(1)/2), cv%lam2(0:cv%m(2)-1), cv%lam3(0:cv%m(3)-1)) ! unused (isolated), a backend
-      cv%lam1 = 0._R_P ; cv%lam2 = 0._R_P ; cv%lam3 = 0._R_P                     ! may place them
-      allocate(cv%f_global(cv%m(1),cv%m(2),cv%m(3)), cv%f_hat(cv%m(1)/2+1,cv%m(2),cv%m(3)))
-      cv%f_hat = (0._R_P, 0._R_P)
-      cv%is_initialized = .true. ! destroy frees the plans of an initialised solver only
-      call cv%make_plans(stat_, errmsg_) ; if (stat_ /= ELISHA_OK) return
-      do k_=1, cv%m(3)
-         o(3) = k_ - 1 ; if (o(3) > cv%m(3) / 2) o(3) = o(3) - cv%m(3)
-         do j_=1, cv%m(2)
-            o(2) = j_ - 1 ; if (o(2) > cv%m(2) / 2) o(2) = o(2) - cv%m(2)
-            do i_=1, cv%m(1)
-               o(1) = i_ - 1 ; if (o(1) > cv%m(1) / 2) o(1) = o(1) - cv%m(1)
-               r2 = sum((real(o, R_P) * self%dxyz)**2)
-               cv%f_global(i_,j_,k_) = 0._R_P
-               if (r2 > 0._R_P) cv%f_global(i_,j_,k_) = 1._R_P / sqrt(r2)
+   enddo
+   allocate(shdr(max(5*nf,1)), sval(max(nv,1)))
+   hf = 0 ; c = 0
+   do b=1, nbl
+      e0 = (b - 1) * product(wb)
+      do d=1, 3
+         do side=1, 2
+            if (.not.on_free_face(b, d, side)) cycle
+            shdr(hf+1:hf+5) = [d, side, coords(1:3,b)] ; hf = hf + 5
+            call slab_range(d, side)
+            do k=lo(3), hi(3)
+               do j=lo(2), hi(2)
+                  do i=lo(1), hi(1)
+                     c = c + 1
+                     sval(c) = win(e0 + (i + gd) + (j + gd - 1) * wb(1) + (k + gd - 1) * wb(1) * wb(2))
+                  enddo
+               enddo
             enddo
          enddo
       enddo
-      allocate(cv%khat(cv%m(1)/2+1,cv%m(2),cv%m(3)))
-      call cv%transform_kernel(stat_, errmsg_) ; if (stat_ /= ELISHA_OK) return
-      cv%f_global = 0._R_P
-      endsubroutine make_convolver
-   endsubroutine free_ghosts
+   enddo
+   ! to rank 0
+   allocate(cnt(nr), rc(nr), rd(nr))
+   cnt = 0 ; rc = 0 ; rd = 0
+   call self%comm%gather_i4(nf, cnt, stat)
+   if (collective_failed(stat, errmsg, HERE)) return
+   tf = 0
+   if (self%comm%rank == 0) then
+      rc = 5 * cnt
+      do r=2, nr
+         rd(r) = rd(r-1) + rc(r-1)
+      enddo
+      tf = sum(cnt)
+   endif
+   allocate(rhdr(max(5*tf,1)))
+   call self%comm%gatherv_i4(shdr, 5*nf, rhdr, rc, rd, stat)
+   if (collective_failed(stat, errmsg, HERE)) return
+   call self%comm%gather_i4(nv, cnt, stat)
+   if (collective_failed(stat, errmsg, HERE)) return
+   tv = 0
+   if (self%comm%rank == 0) then
+      rc = cnt ; rd = 0
+      do r=2, nr
+         rd(r) = rd(r-1) + rc(r-1)
+      enddo
+      tv = sum(cnt)
+   endif
+   allocate(rval(max(tv,1)))
+   call self%comm%gatherv_r(sval, nv, rval, rc, rd, stat)
+   if (collective_failed(stat, errmsg, HERE)) return
+   if (self%comm%rank /= 0) return
+   if (allocated(self%g_free)) deallocate(self%g_free)
+   allocate(self%g_free(1-gd:self%n(1)+gd,1-gd:self%n(2)+gd,1-gd:self%n(3)+gd))
+   self%g_free = 0._R_P
+   c = 0
+   do hf=0, tf-1
+      d = rhdr(5*hf+1) ; side = rhdr(5*hf+2)
+      call slab_range(d, side)
+      do k=lo(3), hi(3)
+         do j=lo(2), hi(2)
+            do i=lo(1), hi(1)
+               c = c + 1
+               self%g_free(rhdr(5*hf+3)*self%nijk(1)+i, rhdr(5*hf+4)*self%nijk(2)+j, rhdr(5*hf+5)*self%nijk(3)+k) = &
+                  rval(c)
+            enddo
+         enddo
+      enddo
+   enddo
+   contains
+      pure function on_free_face(b_, d_, side_) result(yes)
+      !< The block b_ of this rank lies on the free-space face (d_, side_), a non-null axis.
+      integer(I4P), intent(in) :: b_, d_, side_ !< Block, axis, side.
+      logical                  :: yes           !< Result.
+
+      yes = .false.
+      if (self%null_xyz(d_)) return
+      if (self%bc(side_,d_) /= ELISHA_BC_FREE_GHOSTS) return
+      if (side_ == 1) then
+         yes = coords(d_,b_) == 0
+      else
+         yes = coords(d_,b_) == nblk(d_) - 1
+      endif
+      endfunction on_free_face
+
+      subroutine slab_range(d_, side_)
+      !< lo, hi: the block-local cells of the ghost slab of the face (d_, side_), inside along the other axes.
+      integer(I4P), intent(in) :: d_, side_ !< Axis, side.
+
+      lo = 1 ; hi = self%nijk
+      if (side_ == 1) then
+         lo(d_) = 1 - gd ; hi(d_) = 0
+      else
+         lo(d_) = self%nijk(d_) + 1 ; hi(d_) = self%nijk(d_) + gd
+      endif
+      endsubroutine slab_range
+   endsubroutine free_ghosts_slab
 
    subroutine subtract_free_ghosts(self, f)
    !< Rank 0, E3c: `f <- f - D(G) u_g` on the interior, u_g the free-space ghost slabs (`g_free`) and zero inside.
