@@ -249,7 +249,8 @@ type :: elisha_spectral_solver_object
       procedure, pass(self), private :: cg_apply_wide    !< Distributed CG: q = D(G) d.
       procedure, pass(self), private :: cg_precondition  !< Distributed CG: z = M^-1 r on the slab sub-solvers.
       procedure, pass(self), private :: cg_dot           !< Distributed CG: sum a b, independent of the rank count.
-      procedure, pass(self), private :: cg_exchange      !< Distributed CG: keyed items from their owner ranks.
+      procedure, pass(self), private :: cg_requests      !< Distributed CG: keyed requests to their owner ranks.
+      procedure, pass(self), private :: cg_deliver       !< Distributed CG: the packed items back to their requesters.
       procedure, pass(self), private :: subtract_free_ghosts !< Rank 0: f <- f - D(G) u_g (E3c).
       procedure, pass(self), private :: put_free_ghosts      !< Rank 0: the free-space ghost slabs into a padded array.
       procedure, pass(self), private :: solve_everywhere     !< `solve_blocks` with `redundant`: every rank solves.
@@ -278,14 +279,16 @@ type :: elisha_spectral_solver_object
       procedure, pass(self) :: stage_potential !< `solve_packed(on_device)`: phi between the device and the host.
 endtype elisha_spectral_solver_object
 
-abstract interface
-   subroutine pack_item(key, v)
-   !< Packs the item `key`, held by this rank, into v (`cg_exchange`).
-   import :: I4P, R_P
-   integer(I4P), intent(in)  :: key  !< Item.
-   real(R_P),    intent(out) :: v(:) !< Values.
-   endsubroutine pack_item
-endinterface
+type :: cg_route
+   !< Distributed CG: the route of one keyed exchange (`cg_requests`, then `cg_deliver`). Between the two calls the caller
+   !< packs the items it serves, `rkey(1:nserve)`, by a direct call: a procedure argument would be an internal procedure
+   !< of the caller, whose trampoline needs an executable stack (refused by ld.lld under flang, CI linux-amd).
+   integer(I4P)              :: nreq=0   !< Requests of this rank.
+   integer(I4P)              :: nserve=0 !< Items this rank serves.
+   integer(I4P), allocatable :: sc(:), sd(:), rc(:), rd(:) !< Alltoallv layout of the keys [0:ranks-1].
+   integer(I4P), allocatable :: pos(:)   !< Position of each request in the received values.
+   integer(I4P), allocatable :: rkey(:)  !< Keys of the items served [nserve].
+endtype cg_route
 
 #ifdef _FFTW
 integer(c_int), parameter :: FFTW_ESTIMATE=64_c_int !< FFTW planner flag, `fftw3.f03`.
@@ -2023,6 +2026,9 @@ contains
    real(R_P),    allocatable :: fsrc(:,:,:), f(:,:,:), u(:,:,:), r(:,:,:), z(:,:,:), d(:,:,:), q(:,:,:) !< Vectors.
    real(R_P),    allocatable :: up(:,:,:)              !< The solution's planes with their ghosts (return).
    real(R_P),    allocatable :: recv(:,:)              !< Items received.
+   type(cg_route)            :: route                  !< Distributed CG: route of a keyed exchange.
+   real(R_P),    allocatable :: served(:)              !< Distributed CG: items served, packed.
+   integer(I4P)              :: iserve                 !< Distributed CG: counter of the items served.
    integer(I4P), allocatable :: klo(:), khi(:)         !< The planes of g_free per rank.
    integer(I4P), allocatable :: key(:), own(:)         !< Requests: keys and owners.
    integer(I4P), allocatable :: sc(:), sd(:), rc(:), rd(:), fill(:), c1(:), d1(:), c2(:), d2(:) !< Alltoallv layout.
@@ -2147,7 +2153,13 @@ contains
          own(c) = self%cown(min(max(gk, 1), self%n(3)) - 1)
       enddo
    enddo
-   call self%cg_exchange(nq, key, own, wx*wy, pack_window, recv, stat, errmsg) ; if (stat /= ELISHA_OK) return
+   call self%cg_requests(nq, key, own, route, stat, errmsg) ; if (stat /= ELISHA_OK) return
+   if (allocated(served)) deallocate(served)
+   allocate(served(max(wx*wy*route%nserve,1)))
+   do iserve=0, route%nserve-1
+      call pack_window(route%rkey(iserve+1), served(wx*wy*iserve+1:wx*wy*iserve+wx*wy))
+   enddo
+   call self%cg_deliver(route, wx*wy, served, recv, stat, errmsg) ; if (stat /= ELISHA_OK) return
    do c=1, nq
       out((c-1)*wx*wy+1:c*wx*wy) = recv(:,c)
    enddo
@@ -2235,6 +2247,9 @@ contains
    integer(I4P), allocatable :: key(:), own(:), tq(:)  !< Requests: source planes, owners, target planes.
    real(R_P),    allocatable :: sgq(:)                 !< Requests: signs.
    real(R_P),    allocatable :: recv(:,:)              !< Planes received.
+   type(cg_route)            :: route                  !< Distributed CG: route of a keyed exchange.
+   real(R_P),    allocatable :: served(:)              !< Distributed CG: items served, packed.
+   integer(I4P)              :: iserve                 !< Distributed CG: counter of the items served.
    integer(I4P)              :: k0, nzl, t, src, nq, q, kk, wx, wy, lo(3), hi(3), d, side !< Counters, sizes.
    real(R_P)                 :: sg                     !< Sign of the rule.
    logical                   :: put                    !< put_free.
@@ -2270,7 +2285,13 @@ contains
          key(nq) = src ; own(nq) = self%cown(src-1) ; tq(nq) = t ; sgq(nq) = sg
       enddo
    endif
-   call self%cg_exchange(nq, key, own, wx*wy, pack_plane, recv, stat, errmsg) ; if (stat /= ELISHA_OK) return
+   call self%cg_requests(nq, key, own, route, stat, errmsg) ; if (stat /= ELISHA_OK) return
+   if (allocated(served)) deallocate(served)
+   allocate(served(max(wx*wy*route%nserve,1)))
+   do iserve=0, route%nserve-1
+      call pack_plane(route%rkey(iserve+1), served(wx*wy*iserve+1:wx*wy*iserve+wx*wy))
+   enddo
+   call self%cg_deliver(route, wx*wy, served, recv, stat, errmsg) ; if (stat /= ELISHA_OK) return
    ! the free-space slabs on the owned planes (x and y faces) before the z copies land, which hold none
    if (put) then
       do d=1, 2
@@ -2442,6 +2463,9 @@ contains
    character(:), allocatable, intent(out), optional :: errmsg      !< Message.
    integer(I4P), allocatable :: key(:), own(:), srcidx(:) !< Requests, source plane -> request.
    real(R_P),    allocatable :: recv(:,:)                 !< Planes received.
+   type(cg_route)            :: route                  !< Distributed CG: route of a keyed exchange.
+   real(R_P),    allocatable :: served(:)              !< Distributed CG: items served, packed.
+   integer(I4P)              :: iserve                 !< Distributed CG: counter of the items served.
    integer(I4P)              :: c, me, k0, nzl, ns(3), par(3), nq, t, t1, t2, s1, s2, s3, k, g3, ii, jj, w !< Counters.
    real(R_P)                 :: sg3, sg23                 !< Signs.
    class(elisha_spectral_solver_object), pointer :: sb    !< The sub-problem's solver.
@@ -2462,7 +2486,13 @@ contains
          nq = nq + 1 ; srcidx(s3) = nq
          key(nq) = s3 ; own(nq) = self%cown(glob(s3, par(3)))
       enddo
-      call self%cg_exchange(nq, key, own, w, pack_sub, recv, stat, errmsg) ; if (stat /= ELISHA_OK) return
+      call self%cg_requests(nq, key, own, route, stat, errmsg) ; if (stat /= ELISHA_OK) return
+      if (allocated(served)) deallocate(served)
+      allocate(served(max(w*route%nserve,1)))
+      do iserve=0, route%nserve-1
+         call pack_sub(route%rkey(iserve+1), served(w*iserve+1:w*iserve+w))
+      enddo
+      call self%cg_deliver(route, w, served, recv, stat, errmsg) ; if (stat /= ELISHA_OK) return
       do k=1, sb%zr(me+1)-sb%zr(me)
          t = sb%zr(me) + k - 1
          s3 = sb%tmap(t,3) ; sg3 = sb%tsgn(t,3)
@@ -2497,7 +2527,13 @@ contains
          endif
          nq = nq + 1 ; key(nq) = s3 ; own(nq) = sb%zown(s3)
       enddo
-      call self%cg_exchange(nq, key, own, w, pack_solution, recv, stat, errmsg) ; if (stat /= ELISHA_OK) return
+      call self%cg_requests(nq, key, own, route, stat, errmsg) ; if (stat /= ELISHA_OK) return
+      if (allocated(served)) deallocate(served)
+      allocate(served(max(w*route%nserve,1)))
+      do iserve=0, route%nserve-1
+         call pack_solution(route%rkey(iserve+1), served(w*iserve+1:w*iserve+w))
+      enddo
+      call self%cg_deliver(route, w, served, recv, stat, errmsg) ; if (stat /= ELISHA_OK) return
       nq = 0
       do k=1, nzl
          g3 = k0 + k - 1
@@ -2582,25 +2618,25 @@ contains
    enddo
    endsubroutine cg_dot
 
-   subroutine cg_exchange(self, nreq, key, owner, w, packer, recv, stat, errmsg)
-   !< Distributed CG: `recv(:,q)`, the `w` values of the item `key(q)` that its owner rank `owner(q)` packs
-   !< (`packer(key, v)` on the owner). Collective (every rank calls it, with its own requests, possibly none).
-   class(elisha_spectral_solver_object), intent(inout)         :: self          !< The solver.
-   integer(I4P),              intent(in)            :: nreq          !< Requests of this rank.
-   integer(I4P),              intent(in)            :: key(1:)       !< Their keys.
-   integer(I4P),              intent(in)            :: owner(1:)     !< Their owner ranks.
-   integer(I4P),              intent(in)            :: w             !< Values per item.
-   procedure(pack_item)                             :: packer        !< Packs an owned item.
-   real(R_P), allocatable,    intent(inout)         :: recv(:,:)     !< Items received [w,nreq].
-   integer(I4P),              intent(out)           :: stat          !< Status.
-   character(:), allocatable, intent(out), optional :: errmsg        !< Message.
-   integer(I4P), allocatable :: sc(:), sd(:), rc(:), rd(:), fill(:), pos(:), skey(:), rkey(:), c1(:), d1(:), c2(:), d2(:)
-   real(R_P),    allocatable :: sval(:), rval(:)       !< Items served and received.
+   subroutine cg_requests(self, nreq, key, owner, route, stat, errmsg)
+   !< Distributed CG: sends the requests `key(q)` to their owner ranks `owner(q)`; `route%rkey(1:route%nserve)` are the
+   !< items this rank serves, to be packed by the caller then passed to `cg_deliver`. Collective (every rank calls it, with
+   !< its own requests, possibly none).
+   class(elisha_spectral_solver_object), intent(inout)         :: self   !< The solver.
+   integer(I4P),              intent(in)            :: nreq   !< Requests of this rank.
+   integer(I4P),              intent(in)            :: key(1:)   !< Their keys.
+   integer(I4P),              intent(in)            :: owner(1:) !< Their owner ranks.
+   type(cg_route),            intent(out)           :: route  !< The route.
+   integer(I4P),              intent(out)           :: stat   !< Status.
+   character(:), allocatable, intent(out), optional :: errmsg !< Message.
+   integer(I4P), allocatable :: fill(:), skey(:)       !< Fill pointers, keys sent.
    integer(I4P)              :: nr, r, q, c            !< Counters.
-   character(*), parameter   :: HERE='elisha_spectral_solver_object%cg_exchange' !< For the messages.
+   character(*), parameter   :: HERE='elisha_spectral_solver_object%cg_requests' !< For the messages.
 
    nr = self%comm%nranks
-   allocate(sc(0:nr-1), sd(0:nr-1), rc(0:nr-1), rd(0:nr-1), fill(0:nr-1), pos(max(nreq,1)))
+   route%nreq = nreq
+   allocate(route%sc(0:nr-1), route%sd(0:nr-1), route%rc(0:nr-1), route%rd(0:nr-1), fill(0:nr-1), route%pos(max(nreq,1)))
+   associate(sc=>route%sc, sd=>route%sd, rc=>route%rc, rd=>route%rd)
    sc = 0
    do q=1, nreq
       sc(owner(q)) = sc(owner(q)) + 1
@@ -2611,27 +2647,43 @@ contains
    do r=1, nr-1
       sd(r) = sd(r-1) + sc(r-1) ; rd(r) = rd(r-1) + rc(r-1)
    enddo
-   allocate(skey(max(nreq,1)), rkey(max(sum(rc),1)))
+   route%nserve = sum(rc)
+   allocate(skey(max(nreq,1)), route%rkey(max(route%nserve,1)))
    fill = sd
    do q=1, nreq
       c = fill(owner(q)) ; fill(owner(q)) = fill(owner(q)) + 1
-      skey(c+1) = key(q) ; pos(q) = c
+      skey(c+1) = key(q) ; route%pos(q) = c
    enddo
-   call self%comm%alltoallv_i4(skey, sc, sd, rkey, rc, rd, stat)
+   call self%comm%alltoallv_i4(skey, sc, sd, route%rkey, rc, rd, stat)
    if (collective_failed(stat, errmsg, HERE)) return
-   allocate(sval(max(w*sum(rc),1)), rval(max(w*nreq,1)))
-   do c=0, sum(rc)-1
-      call packer(rkey(c+1), sval(w*c+1:w*c+w))
-   enddo
-   c1 = w * rc ; d1 = w * rd ; c2 = w * sc ; d2 = w * sd
+   endassociate
+   endsubroutine cg_requests
+
+   subroutine cg_deliver(self, route, w, sval, recv, stat, errmsg)
+   !< Distributed CG: `recv(:,q)`, the `w` values of the request q of `cg_requests`, from the items this rank serves,
+   !< packed in `sval` (item c, the key `route%rkey(c)`, in `sval(w*(c-1)+1:w*c)`). Collective.
+   class(elisha_spectral_solver_object), intent(inout)         :: self    !< The solver.
+   type(cg_route),            intent(in)            :: route   !< The route of `cg_requests`.
+   integer(I4P),              intent(in)            :: w       !< Values per item.
+   real(R_P),                 intent(in)            :: sval(1:) !< Items served, packed [w*nserve].
+   real(R_P), allocatable,    intent(inout)         :: recv(:,:) !< Items received [w,nreq].
+   integer(I4P),              intent(out)           :: stat    !< Status.
+   character(:), allocatable, intent(out), optional :: errmsg  !< Message.
+   integer(I4P), allocatable :: c1(:), d1(:), c2(:), d2(:) !< Alltoallv layout of the values.
+   real(R_P),    allocatable :: rval(:)                 !< Items received, packed.
+   integer(I4P)              :: q                       !< Counter.
+   character(*), parameter   :: HERE='elisha_spectral_solver_object%cg_deliver' !< For the messages.
+
+   allocate(rval(max(w*route%nreq,1)))
+   c1 = w * route%rc ; d1 = w * route%rd ; c2 = w * route%sc ; d2 = w * route%sd
    call self%comm%alltoallv_r(sval, c1, d1, rval, c2, d2, stat)
    if (collective_failed(stat, errmsg, HERE)) return
    if (allocated(recv)) deallocate(recv)
-   allocate(recv(w,max(nreq,1)))
-   do q=1, nreq
-      recv(:,q) = rval(w*pos(q)+1:w*pos(q)+w)
+   allocate(recv(w,max(route%nreq,1)))
+   do q=1, route%nreq
+      recv(:,q) = rval(w*route%pos(q)+1:w*route%pos(q)+w)
    enddo
-   endsubroutine cg_exchange
+   endsubroutine cg_deliver
 
    subroutine subtract_free_ghosts(self, f)
    !< Rank 0, E3c: `f <- f - D(G) u_g` on the interior, u_g the free-space ghost slabs (`g_free`) and zero inside.
