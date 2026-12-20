@@ -1,11 +1,24 @@
-# Verification
+# Executive V&V Ledger
 
-ELISHA's solvers are verified against analytic and discrete solutions, not against the code they came from. The
-bitwise parity tests hold every solver to ADAM's FLAIL ([the spectral solver](/reference/spectral#what-changed-from-adam-and-what-did-not),
-[the hierarchical solver](/reference/hierarchical#what-changed-from-adam-and-what-did-not)). The physics
-verification, which ADAM ran with its FLAIL drivers, moved here with ADAM issue #136 (decision D2): ELISHA is the
-source of truth for these solvers. The cases, sources, exact solutions and bounds are ADAM's. The drivers call ELISHA,
-build their meshes with `elisha_mesh_object`, and report a refusal as the status code ELISHA returns (decision D3).
+ELISHA's verification and uncertainty-quantification evidence is organized into four pillars ([Methodology & GCI](/verification/methodology)):
+
+1. **Executive V&V Ledger** (this page): observed orders of accuracy $\hat{p} \pm \sigma_p$, asymptotic consistency ratios $R_{\text{asym}}$, and 4-grid Roache $\mathrm{GCI}_{21}$ bounds at a glance;
+2. **[AMOS External-Oracle Suite](/verification/amos/)**: independent 3-D analytical and manufactured PDE verification ([AM1 Spectral $D(G)$ & PEC coil](/verification/amos/spectral-bcs), [AM2 2:1 AMR, free space & Roache GCI](/verification/amos/amr-isolated)) sharing zero source code with ELISHA;
+3. **Internal Physics Suite**: ELISHA's self-contained discrete and continuum elliptic benchmarks ([SV-2](/verification/fft-poisson), [SV-6](/verification/isolated-solver), [SV-9 / SV-12](/verification/multigrid-amr), [SV-13](/verification/james-step), [Face kinds & $D(G)$](/verification/face-kinds));
+4. **[Contracts & Regression](/verification/contracts)**: library symbol purity (`0` `AMOS`/`GIDEON` symbols in `libelisha*.a`), 36 deterministic `ELISHA_ERR_*` status codes, multi-rank bitwise slab invariance, and CPU-vs-GPU cuFFT/OpenACC parity on NVIDIA A30 and GeForce RTX 4070.
+
+![ELISHA x AMOS Executive V&V Ledger: observed vs formal convergence orders](/verification/amos-vv-ledger.png)
+
+*Observed convergence orders $\hat{p} \pm \sigma_p$ (coloured markers and error bars) against formal design orders $p \in \{2, 4, 6, 8\}$ (vertical grey ticks) across all external-oracle AMOS Code-Verification and 4-grid Roache Solution-Verification campaigns (`bash scripts/run_vv.sh`).*
+
+## Quantitative AMOS V&V Summary
+
+<!--@include: ./_tables/amos-executive-ledger.md-->
+
+## Internal Physics Suite (`SV-2` to `SV-13` & `D(G)`)
+
+ELISHA's solvers are also verified by their internal physics drivers against discrete eigenvalues, lattice Green's functions, and frozen reference solvers ([the spectral solver](/reference/spectral#what-changed-from-adam-and-what-did-not),
+[the hierarchical solver](/reference/hierarchical#what-changed-from-adam-and-what-did-not)):
 
 <div class="elisha-gallery">
 

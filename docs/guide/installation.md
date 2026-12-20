@@ -15,7 +15,7 @@ curl -fsSL https://github.com/szaghi/ELISHA/releases/latest/download/install.sh 
 
 ```bash
 git clone https://github.com/szaghi/ELISHA && cd ELISHA
-fobis fetch                      # PENF, into src/third_party/ (and GIDEON, for one test)
+fobis fetch                      # PENF, into src/third_party/ (plus GIDEON and AMOS, for the tests)
 fobis build --mode static-gnu    # lib/gnu/static/libelisha.a (shared-gnu: libelisha.so)
 ```
 
@@ -36,7 +36,8 @@ The device library (cuFFT and OpenACC, nvfortran): `fobis build --mode static-nv
 ELISHA = { git = "https://github.com/szaghi/ELISHA", branch = "main" }
 ```
 
-fpm builds the serial library (`-DELISHA_NO_MPI`) with FFTW: link `-lfftw3`.
+fpm builds the serial library (`-DELISHA_NO_MPI`) with FFTW: link `-lfftw3`. `GIDEON` and `AMOS` are `dev-dependencies`,
+fetched for `fpm test` only and never compiled into `libelisha`.
 
 ## Known compiler issues
 

@@ -1,6 +1,14 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
+import { createLogger } from 'vite'
 import { withMermaid } from 'vitepress-plugin-mermaid'
+
+const viteLogger = createLogger()
+const origInfo = viteLogger.info.bind(viteLogger)
+viteLogger.info = (msg, options) => {
+  if (msg.includes('optimized dependencies changed') && msg.includes('debug')) return
+  origInfo(msg, options)
+}
 
 // formal's sidebar of the API pages (docs/api/_sidebar.json), when the API has been generated
 const apiSidebarFile = resolve(__dirname, '../api/_sidebar.json')
@@ -10,7 +18,8 @@ export default withMermaid({
   title: 'ELISHA',
   description: 'Elliptic Laplacian Inversion, Spectral and Hierarchical Algorithms: FFT and AMR multigrid Poisson solvers for HPC',
   base: '/ELISHA/',
-  srcExclude: ['ford.md', 'brand/**'],
+  srcExclude: ['ford.md', 'brand/**', '**/_tables/**'],
+  router: { prefetchLinks: false },
 
   // the identity (Futatsu-bi in Koyo, docs/brand/): an adaptive SVG favicon with PNG and ICO fallbacks, the touch icon,
   // the web manifest and the theme colour of each scheme
@@ -65,7 +74,7 @@ export default withMermaid({
       { text: 'Tutorial',     link: '/tutorial/' },
       { text: 'Cookbook',     link: '/cookbook/' },
       { text: 'Reference',    link: '/reference/' },
-      { text: 'Verification', link: '/verification/' },
+      { text: 'V&V',          link: '/verification/' },
       { text: 'API',          link: '/api/' },
       { text: 'GitHub',       link: 'https://github.com/szaghi/ELISHA' },
     ],
@@ -119,13 +128,24 @@ export default withMermaid({
           { text: 'The device backends',       link: '/reference/device' },
           { text: 'L0: the math',              link: '/reference/math' },
         ] },
-        { text: 'Verification', collapsed: true, items: [
-          { text: 'Overview: drivers, harness, device', link: '/verification/' },
-          { text: 'SV-2 The spectral solver, periodic', link: '/verification/fft-poisson' },
-          { text: 'SV-6 The spectral solver, isolated', link: '/verification/isolated-solver' },
+        { text: 'V&V: Executive Ledger', collapsed: false, items: [
+          { text: 'Executive Ledger',  link: '/verification/' },
+          { text: 'Methodology & GCI', link: '/verification/methodology' },
+        ] },
+        { text: 'V&V: AMOS Oracles', collapsed: false, items: [
+          { text: 'Overview',                      link: '/verification/amos/' },
+          { text: 'AM1 Spectral D(G) & PEC coil',  link: '/verification/amos/spectral-bcs' },
+          { text: 'AM2 2:1 AMR, free space & GCI', link: '/verification/amos/amr-isolated' },
+        ] },
+        { text: 'V&V: Internal Suite', collapsed: true, items: [
+          { text: 'SV-2 The spectral solver, periodic',         link: '/verification/fft-poisson' },
+          { text: 'SV-6 The spectral solver, isolated',         link: '/verification/isolated-solver' },
           { text: 'SV-9, SV-12 The hierarchical solver on AMR', link: '/verification/multigrid-amr' },
-          { text: 'SV-13 The James step', link: '/verification/james-step' },
-          { text: 'Face kinds and the wide D(G)', link: '/verification/face-kinds' },
+          { text: 'SV-13 The James step',                       link: '/verification/james-step' },
+          { text: 'Face kinds and the wide D(G)',               link: '/verification/face-kinds' },
+        ] },
+        { text: 'V&V: Contracts & Regression', collapsed: true, items: [
+          { text: 'Parity, status & device contracts', link: '/verification/contracts' },
         ] },
         { text: 'Project', collapsed: true, items: [
           { text: 'Performance',               link: '/guide/performance' },
@@ -153,6 +173,10 @@ export default withMermaid({
   mermaid: {},
 
   vite: {
+    customLogger: viteLogger,
+    esbuild: {
+      target: 'es2022',
+    },
     // Build with an explicit modern JS target so the docs compile regardless of
     // which mermaid/vitepress/esbuild versions npm resolves. Vite's default
     // es2020 target forces esbuild to down-level modern syntax (e.g. the
@@ -160,6 +184,13 @@ export default withMermaid({
     // dies. es2022 needs no lowering and is within VitePress's browser floor.
     build: {
       target: 'es2022',
+      chunkSizeWarningLimit: 720,
+    },
+    optimizeDeps: {
+      include: ['mermaid', 'fastdom', 'cytoscape-fcose'],
+      esbuildOptions: {
+        target: 'es2022',
+      },
     },
   },
 })

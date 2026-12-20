@@ -35,7 +35,7 @@
 </tr>
 <tr>
 <td><b>⚡ Many ranks, many GPUs</b><br><sub>Any MPI communicator, or none (the serial build); FFTW on the host, cuFFT and OpenACC on NVIDIA GPUs, with your arrays on the device if you like, bitwise the same. On an A30 the multigrid takes 17 to 37% less time than the reference GPU kernels, and solves a 3.9 M-cell AMR problem in half the time of 64 CPU cores. <a href="https://szaghi.github.io/ELISHA/tutorial/09-gpu">On the GPU</a> · <a href="https://szaghi.github.io/ELISHA/guide/performance">Performance</a></sub></td>
-<td><b>🔬 Verification you can rerun</b><br><sub>Bitwise against a frozen reference implementation on 1 to 3 ranks with gfortran, nvfortran and ifx, and on an A30; the physics against analytic solutions; scaling ladders to 64 CPU ranks and 4 A30s; every number in the documentation printed by a program that CI compiles and runs. <a href="https://szaghi.github.io/ELISHA/verification/">Verification</a></sub></td>
+<td><b>🔬 Verification you can rerun</b><br><sub>External 3-D analytical and manufactured <a href="https://github.com/szaghi/AMOS">AMOS</a> oracles up to 8th-order wide D(G), 4-grid Roache GCI uncertainty quantification, bitwise parity against a frozen reference implementation on 1 to 4 ranks with gfortran, nvfortran and ifx, and cuFFT/OpenACC parity on NVIDIA A30 and RTX 4070 GPUs; every number in the documentation printed by a program that CI compiles and runs. <a href="https://szaghi.github.io/ELISHA/verification/">V&amp;V Ledger</a></sub></td>
 </tr>
 </table>
 </div>
@@ -58,7 +58,7 @@
 
 ```bash
 git clone https://github.com/szaghi/ELISHA && cd ELISHA
-fobis fetch                                               # PENF (and GIDEON, for one test)
+fobis fetch                                               # PENF (plus GIDEON and AMOS, for the tests)
 fobis build --mode static-gnu                             # lib/gnu/static/libelisha.a, MPI
 fobis build --mode tests-gnu && bash scripts/run_tests.sh # the test programs, MPI ones on 2 ranks
 ```

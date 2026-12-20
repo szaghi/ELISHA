@@ -26,7 +26,7 @@ hero:
       text: API
       link: /api/
     - theme: alt
-      text: Verification
+      text: V&V
       link: /verification/
     - theme: alt
       text: View on GitHub
@@ -84,9 +84,9 @@ features:
       width: 44
       height: 44
     title: Verification you can rerun
-    details: Bitwise against a frozen reference implementation on 1 to 3 ranks with gfortran, nvfortran and ifx, and on an A30; the physics against analytic solutions; every number in these pages printed by a program that CI compiles and runs.
+    details: External 3-D analytical and manufactured AMOS oracles up to 8th-order wide D(G), 4-grid Roache GCI uncertainty quantification, bitwise parity against a frozen reference implementation on 1 to 4 ranks with gfortran, nvfortran and ifx, and cuFFT/OpenACC parity on NVIDIA A30 and RTX 4070 GPUs.
     link: /verification/
-    linkText: Verification
+    linkText: V&V Ledger
 ---
 
 <script setup>
@@ -122,7 +122,7 @@ const authors = [
 
 ```bash [Build and test]
 git clone https://github.com/szaghi/ELISHA && cd ELISHA
-fobis fetch                                               # PENF (and GIDEON, for one test)
+fobis fetch                                               # PENF (plus GIDEON and AMOS, for the tests)
 fobis build --mode static-gnu                             # lib/gnu/static/libelisha.a, MPI
 fobis build --mode tests-gnu && bash scripts/run_tests.sh # the test programs, MPI ones on 2 ranks
 ```
