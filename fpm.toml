@@ -12,6 +12,7 @@ PENF = { git="https://github.com/szaghi/PENF.git", branch="master" }
 
 [dev-dependencies]
 GIDEON = { git="https://github.com/szaghi/GIDEON.git", branch="main" }
+AMOS = { git="https://github.com/szaghi/AMOS.git", branch="main" }
 
 [library]
 source-dir = "src/lib"
@@ -158,3 +159,8 @@ main = "elisha_sv_mg_mpi.F90"
 name = "elisha_sv_bc_mpi"
 source-dir = "src/tests"
 main = "elisha_sv_bc_mpi.F90"
+
+[[test]]
+name = "elisha_vv_amos_mpi"
+source-dir = "src/tests"
+main = "elisha_vv_amos_mpi.F90"

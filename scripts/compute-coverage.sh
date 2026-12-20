@@ -3,7 +3,7 @@
 set -euo pipefail
 
 PCT=$(set +o pipefail
-      find . -name '*.gcda' | xargs -r gcov 2>/dev/null | \
+      find . -name '*.gcda' ! -name 'amos*.gcda' ! -name 'gideon*.gcda' ! -name 'penf*.gcda' | xargs -r gcov 2>/dev/null | \
         awk '/^Lines executed:/{
           match($0, /([0-9.]+)% of ([0-9]+)/, a)
           total += a[2]; covered += a[1]/100 * a[2]
